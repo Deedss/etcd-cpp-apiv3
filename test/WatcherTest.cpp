@@ -228,8 +228,8 @@ TEST_CASE("using two watcher") {
 
 // TEST_CASE("request cancellation")
 // {
-//   etcd::Client etcd(etcd_url);
-//   etcd.set("/test/key1", "42").wait();
+//   etcd::SyncClient etcd(etcd_url);
+//   etcd.set("/test/key1", "42");
 
 //   pplx::task<etcd::Response> res = etcd.watch("/test/key1");
 //   CHECK(!res.is_done());

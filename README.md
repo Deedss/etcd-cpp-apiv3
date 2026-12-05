@@ -79,10 +79,39 @@ anywhere.
 
     cmake -S . -B build -DETCD_BUILD_TESTS=ON
     cmake --build build -j$(nproc)
-    cd build && ctest --output-on-failure
+    cd build && ctest -L basic --output-on-failure
 
-The tests talk to an etcd server at `http://127.0.0.1:2379`. To use another server, set the
-`ETCD_ENDPOINTS` environment variable, e.g. `ETCD_ENDPOINTS=http://10.0.0.5:2379 ctest`.
+The tests talk to a real etcd server at `http://127.0.0.1:2379`. To use another server, set the
+`ETCD_ENDPOINTS` environment variable, e.g. `ETCD_ENDPOINTS=http://10.0.0.5:2379 ctest -L basic`.
+The `basic` run takes about 6 minutes, most of it in `LockTest` and `WatcherTest`.
+
+Each test has a CTest label for the etcd setup it needs. Run one group at a time with `ctest -L <label>`:
+
+| Label     | Tests | etcd setup |
+|-----------|-------|------------|
+| `basic`   | CampaignTest, ElectionTest, EtcdSyncTest, EtcdTest, ForkTest, KeepAliveTest, LockTest, MemLeakTest, MemLeakWatcherTest, TransactionTest, WatcherTest | a plain `etcd` |
+| `ipv6`    | EtcdResolverTest | `etcd --listen-client-urls http://127.0.0.1:2379,http://[::1]:2379 --advertise-client-urls http://127.0.0.1:2379` |
+| `cluster` | EtcdMemberTest | a plain single-member `etcd`. The test starts a second member itself, using `etcd` from `PATH` (or `$ETCD_BIN`), then removes it again. |
+| `auth`    | AuthTest | `etcdctl user add root --new-user-password=root && etcdctl auth enable` (with `ETCDCTL_API=3`) |
+| `tls`     | SecurityChannelTest | run `test/security-config/setup-ca.sh`, then start etcd with the certificates it creates (see below) |
+
+TLS setup, run from the `test/` directory:
+
+```bash
+./security-config/setup-ca.sh
+etcd --cert-file security-config/certs/etcd0.example.com.crt \
+     --key-file security-config/private/etcd0.example.com.key \
+     --client-cert-auth --trusted-ca-file security-config/certs/ca.crt \
+     --listen-client-urls https://127.0.0.1:2379 \
+     --advertise-client-urls https://127.0.0.1:2379
+# afterwards: ./security-config/reset-ca.sh removes the generated files
+```
+
+`RewatchTest` is built but not registered with CTest. It keeps writing to etcd for a long time while
+you stop and restart the server by hand, to check that a `Watcher` reconnects.
+
+If `http_proxy`/`https_proxy` are set in your environment, unset them before running the tests. See
+[HTTP proxies](#http-proxies) for why.
 
 ## Using it in your CMake project
 
@@ -236,6 +265,21 @@ etcd::SyncClient etcd("http://127.0.0.1:2379", args);
 ```
 
 In that case also link `gRPC::grpc++` to your target.
+
+### HTTP proxies
+
+gRPC routes connections through the proxy in the `http_proxy`/`https_proxy` environment variables,
+etcd connections included. With a single endpoint, `no_proxy` can exclude it. With several endpoints
+(`"http://a:2379,http://b:2379"`), `no_proxy` doesn't match. The connection then goes to the proxy
+and fails, with error 14 (`connections to all backends failing`) or, if a gRPC timeout is set,
+`ERROR_GRPC_DEADLINE_EXCEEDED`. Either unset the proxy variables for the process, or turn proxy
+support off for the client:
+
+```c++
+grpc::ChannelArguments args;
+args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
+etcd::SyncClient etcd("http://a:2379,http://b:2379", args);
+```
 
 ### Timeouts
 

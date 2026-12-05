@@ -1,0 +1,54 @@
+#define CATCH_CONFIG_MAIN
+#include <catch.hpp>
+
+#include <iostream>
+
+#include "etcd/SyncClient.hpp"
+
+static const std::string etcd_url =
+    etcdv3::detail::resolve_etcd_endpoints("http://127.0.0.1:2379");
+
+TEST_CASE("setup with auth") {
+  etcd::SyncClient* etcd = etcd::SyncClient::WithUser(etcd_url, "root", "root");
+  etcd->rmdir("/test", true);
+}
+
+TEST_CASE("add a new key after authenticate") {
+  etcd::SyncClient* etcd = etcd::SyncClient::WithUser(etcd_url, "root", "root");
+  etcd->rmdir("/test", true);
+  etcd::Response resp = etcd->add("/test/key1", "42");
+  REQUIRE(0 == resp.error_code());
+  CHECK("create" == resp.action());
+  etcd::Value const& val = resp.value();
+  CHECK("42" == val.as_string());
+  CHECK("/test/key1" == val.key());
+  CHECK(!val.is_dir());
+  CHECK(0 < val.created_index());
+  CHECK(0 < val.modified_index());
+  CHECK(1 == val.version());
+  CHECK(0 < resp.index());
+  CHECK(
+      etcd::ERROR_KEY_ALREADY_EXISTS ==
+      etcd->add("/test/key1", "43").error_code());  // Key already exists
+  CHECK(
+      etcd::ERROR_KEY_ALREADY_EXISTS ==
+      etcd->add("/test/key1", "42").error_code());  // Key already exists
+  CHECK("etcd-cpp-apiv3: key already exists" ==
+        etcd->add("/test/key1", "42").error_message());
+}
+
+TEST_CASE("read a value from etcd") {
+  etcd::SyncClient* etcd = etcd::SyncClient::WithUser(etcd_url, "root", "root");
+  etcd::Response resp = etcd->get("/test/key1");
+  CHECK("get" == resp.action());
+  REQUIRE(resp.is_ok());
+  REQUIRE(0 == resp.error_code());
+  CHECK("42" == resp.value().as_string());
+  CHECK("" == etcd->get("/test").value().as_string());  // key points to a
+                                                              // directory
+}
+
+TEST_CASE("cleanup") {
+  etcd::SyncClient* etcd = etcd::SyncClient::WithUser(etcd_url, "root", "root");
+  REQUIRE(0 == etcd->rmdir("/test", true).error_code());
+}
