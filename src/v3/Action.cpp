@@ -29,6 +29,20 @@ etcdv3::Action::~Action() {
   context.TryCancel();
 }
 
+void etcdv3::Action::ShutdownAndDrain() {
+  // A pending Finish() writes the call's final status when it is drained;
+  // that status would only say "cancelled" (by us), so keep the real one.
+  grpc::Status saved_status = status;
+  context.TryCancel();
+  cq_.Shutdown();
+  void* tag;
+  bool ok;
+  while (cq_.Next(&tag, &ok)) {
+    // discard: the call is cancelled, we only need gRPC to release it
+  }
+  status = saved_status;
+}
+
 void etcdv3::Action::InitAction() {
   if (!parameters.auth_token.empty()) {
     // use `token` as the key, see:
@@ -104,6 +118,11 @@ void etcdv3::Action::waitForResponse() {
       }
       break;
     }
+    }
+    if (!status.ok()) {
+      // the call may still be in flight (e.g. after a timeout): cancel it and
+      // drain the queue so gRPC can free it
+      ShutdownAndDrain();
     }
   } else {
     cq_.Next(&got_tag, &ok);

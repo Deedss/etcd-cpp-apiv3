@@ -81,6 +81,13 @@ class Action {
   etcdv3::ActionParameters parameters;
   std::chrono::high_resolution_clock::time_point start_timepoint;
 
+  // Cancels the call and pulls every outstanding event off the completion
+  // queue. gRPC only frees a call (and its reference to the channel) once all
+  // of its operations have been returned by Next(), so any path that gives up
+  // on a call early must go through here, or the call and channel leak.
+  // `status` is left as it was before the call.
+  void ShutdownAndDrain();
+
  private:
   // Init things like auth token, etc.
   void InitAction();

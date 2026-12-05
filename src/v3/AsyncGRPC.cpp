@@ -1292,6 +1292,7 @@ void etcdv3::AsyncWatchAction::waitForResponse() {
 
   // failed to create the watcher
   if (!status.ok()) {
+    ShutdownAndDrain();
     return;
   }
 
@@ -1379,6 +1380,9 @@ void etcdv3::AsyncWatchAction::waitForResponse() {
       break;
     }
   }
+  // Whichever way the loop ended, operations may still be pending on the
+  // stream: drain them so the call and its channel are released.
+  ShutdownAndDrain();
 }
 
 void etcdv3::AsyncWatchAction::waitForResponse(
@@ -1393,6 +1397,8 @@ void etcdv3::AsyncWatchAction::waitForResponse(
     auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::high_resolution_clock::now() - start_timepoint);
     callback(etcd::Response(resp, duration));
+    ShutdownAndDrain();
+    return;
   }
 
   while (true) {
@@ -1468,6 +1474,9 @@ void etcdv3::AsyncWatchAction::waitForResponse(
       break;
     }
   }
+  // Whichever way the loop ended, operations may still be pending on the
+  // stream: drain them so the call and its channel are released.
+  ShutdownAndDrain();
 }
 
 void etcdv3::AsyncWatchAction::CancelWatch() {

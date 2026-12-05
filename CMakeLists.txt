@@ -5,8 +5,7 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 option(BUILD_SHARED_LIBS "Build etcd-cpp-api as a shared library" ON)
-option(ETCD_BUILD_TESTS "Build the tests (running them needs an etcd server)"
-       ON)
+option(ETCD_BUILD_TESTS  "Build the tests (running them needs an etcd server)" OFF)
 option(ETCD_WERROR       "Treat compiler warnings as errors" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)

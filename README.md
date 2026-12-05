@@ -291,7 +291,12 @@ etcd.set_grpc_timeout(std::chrono::seconds(5));
 ```
 
 A call that times out returns a response with `ERROR_GRPC_DEADLINE_EXCEEDED`. This matters most for
-calls that can block for a long time, such as `lock()`, `campaign()` and `watch()`.
+calls that can block for a long time, such as `lock()` and `campaign()`.
+
+The timeout applies to request/response calls only. It does **not** apply to `watch()` or to
+`etcd::Watcher`: a blocking `watch()` waits until the key changes, however long that takes. If you
+need to stop waiting, for example when your component shuts down, use an `etcd::Watcher` and call
+`Cancel()` on it.
 
 ## Key/value operations
 
