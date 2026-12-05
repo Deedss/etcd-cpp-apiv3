@@ -1,86 +1,64 @@
-# grpc stuffs
-set_source_files_properties(${PROTOBUF_GENERATES} PROPERTIES GENERATED TRUE)
+include("${PROJECT_SOURCE_DIR}/cmake/EtcdGenerateProtos.cmake")
 
-macro(include_generated_protobuf_files target)
-    target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../proto/gen)
-    target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../proto/gen/proto)
-endmacro()
+# Generated code lands in gen/proto/. Sources include it as "proto/rpc.pb.h",
+# and the generated files include each other as "kv.pb.h", so both gen/ and
+# gen/proto/ are (private) include directories.
+set(ETCD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/gen")
 
-# prepare common objects
-file(GLOB_RECURSE CPP_CLIENT_CORE_SRC
-                  RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/KeepAlive.cpp"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/Response.cpp"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/SyncClient.cpp"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/Value.cpp"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/Watcher.cpp"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/**/*.cpp"
+etcd_generate_protos(ETCD_PROTO_SRCS
+  PROTO_DIR "${PROJECT_SOURCE_DIR}/proto"
+  OUT_DIR   "${ETCD_GEN_DIR}/proto"
+  PROTOS
+    auth.proto
+    etcdserver.proto
+    kv.proto
+    rpc.proto
+    v3election.proto
+    v3lock.proto
+    gogoproto/gogo.proto
+    google/api/annotations.proto
+    google/api/http.proto
+  GRPC_PROTOS
+    rpc.proto
+    v3election.proto
+    v3lock.proto
 )
 
-add_library(etcd-cpp-api-core-objects OBJECT ${CPP_CLIENT_CORE_SRC} ${PROTOBUF_GENERATES})
-use_cxx(etcd-cpp-api-core-objects)
-set_exceptions(etcd-cpp-api-core-objects)
-add_dependencies(etcd-cpp-api-core-objects protobuf_generates)
-include_generated_protobuf_files(etcd-cpp-api-core-objects)
-target_link_libraries(etcd-cpp-api-core-objects PUBLIC
-                      ${OPENSSL_LIBRARIES}
-                      ${GRPC_LIBRARIES}
+add_library(etcd-cpp-api
+  KeepAlive.cpp
+  Response.cpp
+  SyncClient.cpp
+  Value.cpp
+  Watcher.cpp
+  v3/Action.cpp
+  v3/AsyncGRPC.cpp
+  v3/KeyValue.cpp
+  v3/Member.cpp
+  v3/Transaction.cpp
+  v3/V3Response.cpp
+  v3/action_constants.cpp
+  ${ETCD_PROTO_SRCS}
 )
-if(TARGET protobuf::libprotobuf)
-    target_link_libraries(etcd-cpp-api-core-objects PUBLIC protobuf::libprotobuf)
-else()
-    target_link_libraries(etcd-cpp-api-core-objects PUBLIC ${PROTOBUF_LIBRARIES})
-endif()
+add_library(etcd-cpp-api::etcd-cpp-api ALIAS etcd-cpp-api)
 
-if(BUILD_ETCD_CORE_ONLY)
-    # add the core library, includes the sycnhronous client only
-    add_library(etcd-cpp-api-core $<TARGET_OBJECTS:etcd-cpp-api-core-objects>)
-    use_cxx(etcd-cpp-api-core)
-    set_exceptions(etcd-cpp-api-core)
-    target_link_libraries(etcd-cpp-api-core PUBLIC
-                          ${OPENSSL_LIBRARIES}
-                          ${GRPC_LIBRARIES}
-    )
-    if(TARGET protobuf::libprotobuf)
-        target_link_libraries(etcd-cpp-api-core PUBLIC protobuf::libprotobuf)
-    else()
-        target_link_libraries(etcd-cpp-api-core PUBLIC ${PROTOBUF_LIBRARIES})
-    endif()
-    include_generated_protobuf_files(etcd-cpp-api-core)
-else()
-    # add the client with asynchronus client
-    add_library(etcd-cpp-api $<TARGET_OBJECTS:etcd-cpp-api-core-objects>
-                            "${CMAKE_CURRENT_SOURCE_DIR}/Client.cpp")
-    use_cxx(etcd-cpp-api)
-    set_exceptions(etcd-cpp-api)
-    target_link_libraries(etcd-cpp-api PUBLIC
-                          ${CPPREST_LIB}  # n.b.: the asynchronous client requires pplx in cpprestsdk
-                          ${OPENSSL_LIBRARIES}
-                          ${GRPC_LIBRARIES}
-    )
-    if(TARGET protobuf::libprotobuf)
-        target_link_libraries(etcd-cpp-api PUBLIC protobuf::libprotobuf)
-    else()
-        target_link_libraries(etcd-cpp-api PUBLIC ${PROTOBUF_LIBRARIES})
-    endif()
-    include_generated_protobuf_files(etcd-cpp-api)
-endif()
+target_include_directories(etcd-cpp-api
+  PUBLIC
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${ETCD_GEN_DIR}
+    ${ETCD_GEN_DIR}/proto
+)
 
-if(BUILD_ETCD_CORE_ONLY)
-    add_library(etcd-cpp-api INTERFACE)
-    target_link_libraries(etcd-cpp-api INTERFACE etcd-cpp-api-core)
-else()
-    add_library(etcd-cpp-api-core INTERFACE)
-    target_link_libraries(etcd-cpp-api-core INTERFACE etcd-cpp-api)
-endif()
+# SyncClient.hpp forward-declares grpc::Channel only when this is defined;
+# with gRPC >= 1.32 it must always be set, for the library and its users.
+target_compile_definitions(etcd-cpp-api PUBLIC WITH_GRPC_CHANNEL_CLASS)
+target_compile_features(etcd-cpp-api PUBLIC cxx_std_11)
 
-if("${CMAKE_VERSION}" VERSION_LESS "3.14")
-    install(TARGETS etcd-cpp-api-core etcd-cpp-api
-            EXPORT etcd-targets
-            RUNTIME DESTINATION bin
-            LIBRARY DESTINATION lib
-            ARCHIVE DESTINATION lib)
-else()
-    install(TARGETS etcd-cpp-api-core etcd-cpp-api
-            EXPORT etcd-targets)
+# gRPC/protobuf only appear in private headers, so users never need their headers.
+target_link_libraries(etcd-cpp-api PRIVATE gRPC::grpc++ protobuf::libprotobuf)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(etcd-cpp-api PRIVATE -Wall $<$<BOOL:${ETCD_WERROR}>:-Werror>)
 endif()

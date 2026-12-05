@@ -2,7 +2,7 @@
 #include <iomanip>
 
 #include "etcd/Value.hpp"
-#include "etcd/v3/KeyValue.hpp"
+#include "v3/KeyValue.hpp"
 
 etcd::Value::Value()
     : dir(false), created(0), modified(0), _version(0), _ttl(0), leaseId(0) {}

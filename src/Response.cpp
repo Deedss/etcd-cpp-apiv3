@@ -1,5 +1,5 @@
 #include "etcd/Response.hpp"
-#include "etcd/v3/V3Response.hpp"
+#include "v3/V3Response.hpp"
 
 #include <iostream>
 

@@ -14,8 +14,8 @@
 #include "proto/v3lock.pb.h"
 
 #include "etcd/Response.hpp"
-#include "etcd/v3/Action.hpp"
-#include "etcd/v3/V3Response.hpp"
+#include "v3/Action.hpp"
+#include "v3/V3Response.hpp"
 
 using grpc::ClientAsyncReader;
 using grpc::ClientAsyncReaderWriter;

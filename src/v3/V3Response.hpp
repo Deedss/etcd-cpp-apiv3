@@ -5,7 +5,7 @@
 #include "proto/kv.pb.h"
 #include "proto/v3election.pb.h"
 
-#include "etcd/v3/KeyValue.hpp"
+#include "v3/KeyValue.hpp"
 #include "etcd/v3/Member.hpp"
 
 namespace etcdv3 {

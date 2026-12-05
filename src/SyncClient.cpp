@@ -46,8 +46,8 @@
 
 #include "etcd/KeepAlive.hpp"
 #include "etcd/SyncClient.hpp"
-#include "etcd/v3/Action.hpp"
-#include "etcd/v3/AsyncGRPC.hpp"
+#include "v3/Action.hpp"
+#include "v3/AsyncGRPC.hpp"
 #include "etcd/v3/Transaction.hpp"
 #include "etcd/v3/action_constants.hpp"
 

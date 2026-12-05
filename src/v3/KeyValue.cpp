@@ -1,4 +1,4 @@
-#include "etcd/v3/KeyValue.hpp"
+#include "v3/KeyValue.hpp"
 
 etcdv3::KeyValue::KeyValue() { ttl = 0; }
 
