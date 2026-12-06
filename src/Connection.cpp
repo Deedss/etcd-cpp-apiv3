@@ -5,11 +5,15 @@
 #include "Connection.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -26,19 +30,13 @@
 #include <grpc/grpc.h>  // for grpc_lame_client_channel_create()
 
 namespace grpc {
-// forward declaration for compatibility with older grpc versions
+// Not in gRPC's public headers, but exported: wraps a C channel (here, a lame
+// channel) in a grpc::Channel.
 std::shared_ptr<Channel> CreateChannelInternal(
     const std::string& host, grpc_channel* c_channel,
-#if defined(WITH_GRPC_CREATE_CHANNEL_INTERNAL_UNIQUE_POINTER)
-    std::unique_ptr<std::vector<
-        std::unique_ptr<experimental::ClientInterceptorFactoryInterface>>>
-        interceptor_creators
-#else
     std::vector<
         std::unique_ptr<grpc::experimental::ClientInterceptorFactoryInterface>>
-        interceptor_creators
-#endif
-);
+        interceptor_creators);
 }  // namespace grpc
 
 namespace etcd {
@@ -249,16 +247,12 @@ std::shared_ptr<Stubs const> make_stubs(
         grpc_lame_client_channel_create(endpoints.c_str(),
                                         GRPC_STATUS_UNAVAILABLE,
                                         message.c_str()),
-#if defined(WITH_GRPC_CREATE_CHANNEL_INTERNAL_UNIQUE_POINTER)
-        nullptr
-#else
         std::vector<std::unique_ptr<
-            grpc::experimental::ClientInterceptorFactoryInterface>>()
-#endif
-    );
+            grpc::experimental::ClientInterceptorFactoryInterface>>());
   } else {
     stubs->channel = grpc::CreateCustomChannel(target, credentials, arguments);
   }
+  stubs->auth = etcdserverpb::Auth::NewStub(stubs->channel);
   stubs->kv = etcdserverpb::KV::NewStub(stubs->channel);
   stubs->watch = etcdserverpb::Watch::NewStub(stubs->channel);
   stubs->cluster = etcdserverpb::Cluster::NewStub(stubs->channel);
@@ -310,12 +304,7 @@ Connection::Connection(
   std::cerr << "[debug] resolved addresses: " << target << std::endl;
 #endif
   stubs_ = make_stubs(endpoints_, target, credentials_, arguments_);
-
-  if (auth_enabled()) {
-    // authenticate right away; if that fails, the first request tries again
-    std::string token;
-    this->auth_token(token);
-  }
+  // n.b.: authenticates on the first request
 }
 
 std::shared_ptr<Stubs const> Connection::stubs() {
@@ -324,18 +313,23 @@ std::shared_ptr<Stubs const> Connection::stubs() {
     std::lock_guard<std::mutex> lock(stubs_mutex_);
     current = stubs_;
   }
+  bool resolved = false;
   if (current->target.empty()) {
     // nothing resolved yet (e.g. DNS wasn't ready at startup): try again
     resolve_again(std::chrono::seconds(1));
+    resolved = true;
+  } else if (resolve_requested_.exchange(false)) {
+    resolve_again(std::chrono::seconds(5));
+    resolved = true;
+  }
+  if (resolved) {
     std::lock_guard<std::mutex> lock(stubs_mutex_);
     current = stubs_;
   }
   return current;
 }
 
-void Connection::report_unavailable() {
-  resolve_again(std::chrono::seconds(5));
-}
+void Connection::report_unavailable() { resolve_requested_.store(true); }
 
 void Connection::resolve_again(std::chrono::steady_clock::duration min_interval) {
   // if another thread is already resolving, leave it to that one
@@ -366,60 +360,179 @@ void Connection::resolve_again(std::chrono::steady_clock::duration min_interval)
   stubs_ = fresh;
 }
 
+struct Connection::AuthCall {
+  grpc::ClientContext context;
+  etcdserverpb::AuthenticateRequest request;
+  etcdserverpb::AuthenticateResponse response;
+};
+
+std::chrono::system_clock::time_point Connection::auth_deadline(
+    std::chrono::microseconds timeout) {
+  return std::chrono::system_clock::now() +
+         (timeout > std::chrono::microseconds::zero()
+              ? timeout
+              : std::chrono::duration_cast<std::chrono::microseconds>(
+                    DEFAULT_AUTH_TIMEOUT));
+}
+
+void Connection::with_token(Stubs const& stubs,
+                            std::chrono::system_clock::time_point deadline,
+                            TokenCallback callback) {
+  if (!auth_enabled()) {
+    callback(grpc::Status::OK, std::string{});
+    return;
+  }
+
+  std::unique_lock<std::mutex> lock(auth_mutex_);
+  // renew a few seconds before etcd expires the token
+  const auto renew_after =
+      std::max(std::chrono::seconds(1), token_ttl_ - std::chrono::seconds(3));
+  if (has_token_ &&
+      std::chrono::steady_clock::now() - token_updated_at_ < renew_after) {
+    const std::string token = token_;
+    lock.unlock();
+    callback(grpc::Status::OK, token);
+    return;
+  }
+
+  waiters_.push_back(std::move(callback));
+  if (authenticating_) {
+    return;  // called back when the call in flight completes
+  }
+  authenticating_ = true;
+  lock.unlock();
+
+  auto call = std::make_shared<AuthCall>();
+  call->context.set_deadline(deadline);
+  call->request.set_name(username_);
+  call->request.set_password(password_);
+  auto self = shared_from_this();
+  stubs.auth->async()->Authenticate(
+      &call->context, &call->request, &call->response,
+      [self, call](grpc::Status status) mutable {
+        auto conn = std::move(self);
+        conn->authenticated(*call, std::move(status));
+        // see release_later(): not on this (gRPC) thread
+        release_later(std::move(conn));
+      });
+}
+
+void Connection::authenticated(AuthCall& call, grpc::Status status) {
+  std::vector<TokenCallback> waiters;
+  std::string token;
+  {
+    std::lock_guard<std::mutex> lock(auth_mutex_);
+    if (status.ok()) {
+      token_ = call.response.token();
+      has_token_ = true;
+    } else if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION &&
+               status.error_message().find("authentication is not enabled") !=
+                   std::string::npos) {
+      // credentials were given but etcd has auth disabled: send no token,
+      // and check again when the token would have expired
+      token_.clear();
+      has_token_ = true;
+      status = grpc::Status::OK;
+    } else {
+      token_.clear();
+      has_token_ = false;
+    }
+    token_updated_at_ = std::chrono::steady_clock::now();
+    token = token_;
+    authenticating_ = false;
+    waiters.swap(waiters_);
+  }
+  for (auto& waiter : waiters) {
+    waiter(status, token);
+  }
+  // the waiters may hold the last reference to a call, and so a channel
+  release_later(std::make_shared<std::vector<TokenCallback>>(std::move(waiters)));
+}
+
 grpc::Status Connection::auth_token(std::string& token,
                                     std::chrono::microseconds timeout) {
   token.clear();
   if (!auth_enabled()) {
     return grpc::Status::OK;
   }
-
-  std::lock_guard<std::mutex> lock(auth_mutex_);
-  const auto now = std::chrono::steady_clock::now();
-  // renew a few seconds before etcd expires the token
-  const auto renew_after =
-      std::max(std::chrono::seconds(1), token_ttl_ - std::chrono::seconds(3));
-  if (has_token_ && now - token_updated_at_ < renew_after) {
-    token = token_;
-    return grpc::Status::OK;
-  }
-
-  auto auth_stub = etcdserverpb::Auth::NewStub(stubs()->channel);
-  grpc::ClientContext context;
-  context.set_deadline(
-      std::chrono::system_clock::now() +
-      (timeout > std::chrono::microseconds::zero()
-           ? timeout
-           : std::chrono::duration_cast<std::chrono::microseconds>(
-                 DEFAULT_AUTH_TIMEOUT)));
-  etcdserverpb::AuthenticateRequest request;
-  etcdserverpb::AuthenticateResponse response;
-  request.set_name(username_);
-  request.set_password(password_);
-  grpc::Status status = auth_stub->Authenticate(&context, request, &response);
-
-  if (status.ok()) {
-    token_ = response.token();
-  } else if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION &&
-             status.error_message().find("authentication is not enabled") !=
-                 std::string::npos) {
-    // credentials were given but etcd has auth disabled: send no token, and
-    // check again when the token would have expired
-    token_.clear();
-  } else {
-    has_token_ = false;
-    token_.clear();
-    return status;
-  }
-  has_token_ = true;
-  token_updated_at_ = now;
-  token = token_;
-  return grpc::Status::OK;
+  auto result =
+      std::make_shared<std::promise<std::pair<grpc::Status, std::string>>>();
+  auto future = result->get_future();
+  with_token(*stubs(), auth_deadline(timeout),
+             [result](grpc::Status const& status, std::string const& token) {
+               result->set_value(std::make_pair(status, token));
+             });
+  auto outcome = future.get();
+  token = outcome.second;
+  return outcome.first;
 }
 
 void Connection::invalidate_token(std::string const& token) {
   std::lock_guard<std::mutex> lock(auth_mutex_);
   if (has_token_ && token_ == token) {
     has_token_ = false;
+  }
+}
+
+namespace {
+// The thread behind release_later(): started on first use, drains its queue
+// and stops at exit.
+class Releaser {
+ public:
+  static Releaser& instance() {
+    static Releaser releaser;
+    return releaser;
+  }
+
+  void add(std::shared_ptr<void const> reference) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_.push_back(std::move(reference));
+    if (!thread_.joinable()) {
+      thread_ = std::thread([this]() { run(); });
+    }
+    cv_.notify_one();
+  }
+
+  ~Releaser() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    cv_.notify_one();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+ private:
+  Releaser() = default;
+
+  void run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+      cv_.wait(lock, [this]() { return stopping_ || !queue_.empty(); });
+      if (queue_.empty()) {
+        return;  // stopping, and nothing left to release
+      }
+      std::deque<std::shared_ptr<void const>> batch;
+      batch.swap(queue_);
+      lock.unlock();
+      batch.clear();  // may destroy channels: not under the mutex
+      lock.lock();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::shared_ptr<void const>> queue_;
+  bool stopping_ = false;
+  std::thread thread_;
+};
+}  // namespace
+
+void release_later(std::shared_ptr<void const> reference) {
+  if (reference) {
+    Releaser::instance().add(std::move(reference));
   }
 }
 

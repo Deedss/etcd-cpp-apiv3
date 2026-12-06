@@ -1,7 +1,7 @@
 #ifndef __V3_RESPONSE_HPP__
 #define __V3_RESPONSE_HPP__
 
-#include <grpc++/grpc++.h>
+#include <grpcpp/grpcpp.h>
 #include "proto/kv.pb.h"
 #include "proto/v3election.pb.h"
 

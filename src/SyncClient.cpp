@@ -10,21 +10,21 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <sstream>
-#include <utility>
 
-#include <grpc++/grpc++.h>
-#include <grpc++/security/credentials.h>
-#include <grpc++/support/status_code_enum.h>
+#include <grpcpp/grpcpp.h>
 
+#include "Calls.hpp"
 #include "Connection.hpp"
+#include "ResponseAccess.hpp"
 #include "etcd/KeepAlive.hpp"
 #include "etcd/SyncClient.hpp"
 #include "etcd/v3/Transaction.hpp"
 #include "etcd/v3/action_constants.hpp"
-#include "v3/Action.hpp"
-#include "v3/AsyncGRPC.hpp"
+#include "proto/rpc.grpc.pb.h"
+#include "proto/v3election.grpc.pb.h"
+#include "v3/Requests.hpp"
+#include "v3/Responses.hpp"
 
 namespace etcd {
 namespace detail {
@@ -75,13 +75,13 @@ static grpc::ChannelArguments client_arguments(
 
 etcd::SyncClient::SyncClient(std::string const& address,
                              std::string const& load_balancer)
-    : conn_(std::make_shared<detail::Connection>(
+    : async_(std::make_shared<detail::Connection>(
           address, grpc::InsecureChannelCredentials(),
           detail::client_arguments(grpc::ChannelArguments(), load_balancer))) {}
 
 etcd::SyncClient::SyncClient(std::string const& address,
                              grpc::ChannelArguments const& arguments)
-    : conn_(std::make_shared<detail::Connection>(
+    : async_(std::make_shared<detail::Connection>(
           address, grpc::InsecureChannelCredentials(),
           detail::client_arguments(arguments))) {}
 
@@ -90,7 +90,7 @@ etcd::SyncClient::SyncClient(std::string const& address,
                              std::string const& password,
                              int const auth_token_ttl,
                              std::string const& load_balancer)
-    : conn_(std::make_shared<detail::Connection>(
+    : async_(std::make_shared<detail::Connection>(
           address, grpc::InsecureChannelCredentials(),
           detail::client_arguments(grpc::ChannelArguments(), load_balancer),
           username, password, auth_token_ttl)) {}
@@ -100,7 +100,7 @@ etcd::SyncClient::SyncClient(std::string const& address,
                              std::string const& password,
                              int const auth_token_ttl,
                              grpc::ChannelArguments const& arguments)
-    : conn_(std::make_shared<detail::Connection>(
+    : async_(std::make_shared<detail::Connection>(
           address, grpc::InsecureChannelCredentials(),
           detail::client_arguments(arguments), username, password,
           auth_token_ttl)) {}
@@ -110,7 +110,7 @@ etcd::SyncClient::SyncClient(std::string const& address, std::string const& ca,
                              std::string const& privkey,
                              std::string const& target_name_override,
                              std::string const& load_balancer)
-    : conn_(std::make_shared<detail::Connection>(
+    : async_(std::make_shared<detail::Connection>(
           address, detail::make_ssl_credentials(ca, cert, privkey),
           detail::client_arguments(grpc::ChannelArguments(), load_balancer,
                                    target_name_override))) {}
@@ -120,7 +120,7 @@ etcd::SyncClient::SyncClient(std::string const& address, std::string const& ca,
                              std::string const& privkey,
                              std::string const& target_name_override,
                              grpc::ChannelArguments const& arguments)
-    : conn_(std::make_shared<detail::Connection>(
+    : async_(std::make_shared<detail::Connection>(
           address, detail::make_ssl_credentials(ca, cert, privkey),
           detail::client_arguments(arguments, "", target_name_override))) {}
 
@@ -168,265 +168,240 @@ std::unique_ptr<etcd::SyncClient> etcd::SyncClient::WithSSL(
 
 etcd::SyncClient::~SyncClient() = default;
 
-bool etcd::SyncClient::prepare(etcdv3::ActionParameters& params,
-                               Response& error) {
-  std::string token;
-  grpc::Status status = conn_->auth_token(token, grpc_timeout);
-  if (!status.ok()) {
-    error = Response(status.error_code(),
-                     "etcd authentication failed: " + status.error_message());
-    return false;
-  }
-  params.auth_token = token;
-  params.grpc_timeout = grpc_timeout;
+etcd::AsyncClient etcd::SyncClient::async() const { return async_; }
 
-  auto stubs = conn_->stubs();
-  params.kv_stub = stubs->kv.get();
-  params.watch_stub = stubs->watch.get();
-  params.cluster_stub = stubs->cluster.get();
-  params.lease_stub = stubs->lease.get();
-  params.lock_stub = stubs->lock.get();
-  params.election_stub = stubs->election.get();
-  params.stubs_owner = stubs;
-  return true;
-}
-
-template <typename T, typename... Extra>
-etcd::Response etcd::SyncClient::run(etcdv3::ActionParameters const& base,
-                                     Extra const&... extra) {
-  for (int attempt = 0;; ++attempt) {
-    etcdv3::ActionParameters params = base;
-    Response error;
-    if (!prepare(params, error)) {
-      return error;
-    }
-    const std::string token = params.auth_token;
-    Response resp =
-        Response::create(std::make_shared<T>(std::move(params), extra...));
-
-    // etcd rejected the token, e.g. it restarted and forgot its simple
-    // tokens: authenticate again, and retry (the request wasn't applied)
-    if (attempt == 0 && conn_->auth_enabled() &&
-        resp.error_code() == grpc::StatusCode::UNAUTHENTICATED) {
-      conn_->invalidate_token(token);
-      continue;
-    }
-    if (resp.is_network_unavailable()) {
-      conn_->report_unavailable();
-    }
-    return resp;
-  }
-}
-
-etcd::Response etcd::SyncClient::head() {
-  return run<etcdv3::AsyncHeadAction>(etcdv3::ActionParameters());
-}
+etcd::Response etcd::SyncClient::head() { return async_.head().get(); }
 
 etcd::Response etcd::SyncClient::get(std::string const& key) {
-  return get(key, 0);
+  return async_.get(key).get();
 }
 
 etcd::Response etcd::SyncClient::get(std::string const& key,
                                      const int64_t revision) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.revision = revision;
-  return run<etcdv3::AsyncRangeAction>(params);
+  return async_.get(key, revision).get();
 }
 
 etcd::Response etcd::SyncClient::set(std::string const& key,
                                      std::string const& value,
                                      const int64_t leaseid) {
-  return put(key, value, leaseid);
+  return async_.set(key, value, leaseid).get();
 }
 
 etcd::Response etcd::SyncClient::add(std::string const& key,
                                      std::string const& value,
                                      const int64_t leaseid) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.value = value;
-  params.lease_id = leaseid;
-  return run<etcdv3::AsyncSetAction>(params, true /* create */);
+  return async_.add(key, value, leaseid).get();
 }
 
 etcd::Response etcd::SyncClient::put(std::string const& key,
                                      std::string const& value) {
-  return put(key, value, 0);
+  return async_.put(key, value).get();
 }
 
 etcd::Response etcd::SyncClient::put(std::string const& key,
                                      std::string const& value,
                                      const int64_t leaseId) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.value = value;
-  params.lease_id = leaseId;
-  return run<etcdv3::AsyncPutAction>(params);
+  return async_.put(key, value, leaseId).get();
 }
 
 etcd::Response etcd::SyncClient::modify(std::string const& key,
                                         std::string const& value,
                                         const int64_t leaseid) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.value = value;
-  params.lease_id = leaseid;
-  return run<etcdv3::AsyncUpdateAction>(params);
+  return async_.modify(key, value, leaseid).get();
 }
 
 etcd::Response etcd::SyncClient::modify_if(std::string const& key,
                                            std::string const& value,
                                            std::string const& old_value,
                                            const int64_t leaseid) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.value = value;
-  params.lease_id = leaseid;
-  params.old_value = old_value;
-  return run<etcdv3::AsyncCompareAndSwapAction>(
-      params, etcdv3::AtomicityType::PREV_VALUE);
+  return async_.modify_if(key, value, old_value, leaseid).get();
 }
 
 etcd::Response etcd::SyncClient::modify_if(std::string const& key,
                                            std::string const& value,
                                            int64_t old_index, int64_t leaseid) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.value = value;
-  params.lease_id = leaseid;
-  params.old_revision = old_index;
-  return run<etcdv3::AsyncCompareAndSwapAction>(
-      params, etcdv3::AtomicityType::PREV_INDEX);
+  return async_.modify_if(key, value, old_index, leaseid).get();
 }
 
 etcd::Response etcd::SyncClient::rm(std::string const& key) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  return run<etcdv3::AsyncDeleteAction>(params);
+  return async_.rm(key).get();
 }
 
 etcd::Response etcd::SyncClient::rm_if(std::string const& key,
                                        std::string const& old_value) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.old_value = old_value;
-  return run<etcdv3::AsyncCompareAndDeleteAction>(
-      params, etcdv3::AtomicityType::PREV_VALUE);
+  return async_.rm_if(key, old_value).get();
 }
 
 etcd::Response etcd::SyncClient::rm_if(std::string const& key,
                                        int64_t old_index) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.old_revision = old_index;
-  return run<etcdv3::AsyncCompareAndDeleteAction>(
-      params, etcdv3::AtomicityType::PREV_INDEX);
+  return async_.rm_if(key, old_index).get();
 }
 
 etcd::Response etcd::SyncClient::rmdir(std::string const& key, bool recursive) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.withPrefix = recursive;
-  return run<etcdv3::AsyncDeleteAction>(params);
+  return async_.rmdir(key, recursive).get();
 }
 
 etcd::Response etcd::SyncClient::rmdir(std::string const& key,
                                        const char* range_end) {
-  return rmdir(key, std::string(range_end));
+  return async_.rmdir(key, range_end).get();
 }
 
 etcd::Response etcd::SyncClient::rmdir(std::string const& key,
                                        std::string const& range_end) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.range_end = range_end;
-  return run<etcdv3::AsyncDeleteAction>(params);
+  return async_.rmdir(key, range_end).get();
 }
-
-namespace {
-// parameters of ls() and keys()
-// (`prefix`: list all keys starting with `key`, else [key, range_end))
-etcdv3::ActionParameters list_params(std::string const& key, bool prefix,
-                                     std::string const& range_end,
-                                     size_t const limit, bool const keys_only,
-                                     int64_t revision) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.range_end = range_end;
-  params.withPrefix = prefix;
-  params.limit = static_cast<int64_t>(limit);
-  params.keys_only = keys_only;
-  params.revision = revision;
-  return params;
-}
-}  // namespace
 
 etcd::Response etcd::SyncClient::ls(std::string const& key) {
-  return ls(key, 0 /* default: no limit */);
+  return async_.ls(key).get();
 }
 
 etcd::Response etcd::SyncClient::ls(std::string const& key,
                                     size_t const limit) {
-  return ls(key, limit, 0);
+  return async_.ls(key, limit).get();
 }
 
 etcd::Response etcd::SyncClient::ls(std::string const& key, size_t const limit,
                                     int64_t revision) {
-  return run<etcdv3::AsyncRangeAction>(
-      list_params(key, true, "", limit, false, revision));
+  return async_.ls(key, limit, revision).get();
 }
 
 etcd::Response etcd::SyncClient::ls(std::string const& key,
                                     std::string const& range_end) {
-  return ls(key, range_end, 0 /* default: no limit */);
+  return async_.ls(key, range_end).get();
 }
 
 etcd::Response etcd::SyncClient::ls(std::string const& key,
                                     std::string const& range_end,
                                     size_t const limit) {
-  return ls(key, range_end, limit, 0);
+  return async_.ls(key, range_end, limit).get();
 }
 
 etcd::Response etcd::SyncClient::ls(std::string const& key,
                                     std::string const& range_end,
                                     size_t const limit, int64_t revision) {
-  return run<etcdv3::AsyncRangeAction>(
-      list_params(key, false, range_end, limit, false, revision));
+  return async_.ls(key, range_end, limit, revision).get();
 }
 
 etcd::Response etcd::SyncClient::keys(std::string const& key) {
-  return keys(key, 0 /* default: no limit */);
+  return async_.keys(key).get();
 }
 
 etcd::Response etcd::SyncClient::keys(std::string const& key,
                                       size_t const limit) {
-  return keys(key, limit, 0);
+  return async_.keys(key, limit).get();
 }
 
 etcd::Response etcd::SyncClient::keys(std::string const& key,
                                       size_t const limit, int64_t revision) {
-  return run<etcdv3::AsyncRangeAction>(
-      list_params(key, true, "", limit, true, revision));
+  return async_.keys(key, limit, revision).get();
 }
 
 etcd::Response etcd::SyncClient::keys(std::string const& key,
                                       std::string const& range_end) {
-  return keys(key, range_end, 0 /* default: no limit */);
+  return async_.keys(key, range_end).get();
 }
 
 etcd::Response etcd::SyncClient::keys(std::string const& key,
                                       std::string const& range_end,
                                       size_t const limit) {
-  return keys(key, range_end, limit, 0);
+  return async_.keys(key, range_end, limit).get();
 }
 
 etcd::Response etcd::SyncClient::keys(std::string const& key,
                                       std::string const& range_end,
                                       size_t const limit, int64_t revision) {
-  return run<etcdv3::AsyncRangeAction>(
-      list_params(key, false, range_end, limit, true, revision));
+  return async_.keys(key, range_end, limit, revision).get();
 }
+
+namespace {
+
+// Waits on a new watch stream for the first change after `revision`
+// (0: from now), within the client's timeout.
+etcd::Response watch_once(std::shared_ptr<etcd::detail::Connection> const& conn,
+                          std::chrono::microseconds timeout,
+                          etcdserverpb::WatchCreateRequest const& create,
+                          bool& unauthenticated, std::string& token) {
+  using etcd::detail::ResponseAccess;
+  const auto started_at = std::chrono::high_resolution_clock::now();
+  auto stubs = conn->stubs();
+  grpc::Status status = conn->auth_token(token, timeout);
+  if (!status.ok()) {
+    return etcd::detail::auth_error(status);
+  }
+
+  grpc::ClientContext context;
+  etcd::detail::add_metadata(context, token, true);
+  if (timeout > std::chrono::microseconds::zero()) {
+    context.set_deadline(std::chrono::system_clock::now() + timeout);
+  }
+  auto stream = stubs->watch->Watch(&context);
+  etcdserverpb::WatchRequest request;
+  *request.mutable_create_request() = create;
+
+  etcdserverpb::WatchResponse reply;
+  bool replied = false;
+  if (stream->Write(request)) {
+    while (stream->Read(&reply)) {
+      // stop at: etcd cancelled the watch (the response says why), a watch
+      // for a future revision (returns right away without events), or the
+      // first change
+      if (reply.canceled() ||
+          (reply.created() &&
+           reply.header().revision() < create.start_revision()) ||
+          reply.events_size() > 0) {
+        replied = true;
+        break;
+      }
+    }
+  }
+  if (replied) {
+    // done with the stream (this also cancels the watch in etcd); otherwise
+    // the stream has ended already, and Finish() tells why
+    context.TryCancel();
+  }
+  status = stream->Finish();
+
+  etcdv3::AsyncWatchResponse parsed;
+  parsed.set_action(etcdv3::WATCH_ACTION);
+  parsed.set_watch_id(reply.watch_id());
+  if (replied) {
+    parsed.ParseResponse(reply);
+  } else {
+    unauthenticated =
+        status.error_code() == grpc::StatusCode::UNAUTHENTICATED;
+    if (status.error_code() == grpc::StatusCode::UNAVAILABLE) {
+      conn->report_unavailable();
+    }
+    parsed.set_error_code(status.error_code());
+    parsed.set_error_message(status.error_message());
+  }
+  return ResponseAccess::from(parsed,
+                              etcd::detail::duration_till_now(started_at));
+}
+
+etcd::Response watch(etcd::AsyncClient const& client,
+                     std::shared_ptr<etcd::detail::Connection> const& conn,
+                     std::string const& key, std::string const& range_end,
+                     bool recursive, int64_t revision) {
+  etcdserverpb::WatchCreateRequest create;
+  etcdv3::detail::make_request_with_ranges(create, key, range_end, recursive);
+  create.set_prev_kv(true);
+  create.set_start_revision(revision);
+  for (int attempt = 0;; ++attempt) {
+    bool unauthenticated = false;
+    std::string token;
+    etcd::Response response = watch_once(conn, client.get_grpc_timeout(),
+                                         create, unauthenticated, token);
+    if (unauthenticated && attempt == 0 && conn->auth_enabled()) {
+      // e.g. etcd restarted and forgot its simple tokens
+      conn->invalidate_token(token);
+      continue;
+    }
+    return response;
+  }
+}
+
+}  // namespace
 
 etcd::Response etcd::SyncClient::watch(std::string const& key, bool recursive) {
   return watch(key, 0 /* from current location */, recursive);
@@ -434,11 +409,7 @@ etcd::Response etcd::SyncClient::watch(std::string const& key, bool recursive) {
 
 etcd::Response etcd::SyncClient::watch(std::string const& key,
                                        int64_t fromIndex, bool recursive) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.withPrefix = recursive;
-  params.revision = fromIndex;
-  return run<etcdv3::AsyncWatchAction>(params);
+  return ::watch(async_, async_.connection(), key, "", recursive, fromIndex);
 }
 
 etcd::Response etcd::SyncClient::watch(std::string const& key,
@@ -454,17 +425,12 @@ etcd::Response etcd::SyncClient::watch(std::string const& key,
 etcd::Response etcd::SyncClient::watch(std::string const& key,
                                        std::string const& range_end,
                                        int64_t fromIndex) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.range_end = range_end;
-  params.revision = fromIndex;
-  return run<etcdv3::AsyncWatchAction>(params);
+  return ::watch(async_, async_.connection(), key, range_end, false,
+                 fromIndex);
 }
 
 etcd::Response etcd::SyncClient::leasegrant(int ttl) {
-  etcdv3::ActionParameters params;
-  params.ttl = ttl;
-  return run<etcdv3::AsyncLeaseGrantAction>(params);
+  return async_.leasegrant(ttl).get();
 }
 
 std::shared_ptr<etcd::KeepAlive> etcd::SyncClient::leasekeepalive(int ttl) {
@@ -474,154 +440,53 @@ std::shared_ptr<etcd::KeepAlive> etcd::SyncClient::leasekeepalive(int ttl) {
 }
 
 etcd::Response etcd::SyncClient::leaserevoke(int64_t lease_id) {
-  etcdv3::ActionParameters params;
-  params.lease_id = lease_id;
-  return run<etcdv3::AsyncLeaseRevokeAction>(params);
+  return async_.leaserevoke(lease_id).get();
 }
 
 etcd::Response etcd::SyncClient::leasetimetolive(int64_t lease_id) {
-  etcdv3::ActionParameters params;
-  params.lease_id = lease_id;
-  return run<etcdv3::AsyncLeaseTimeToLiveAction>(params);
+  return async_.leasetimetolive(lease_id).get();
 }
 
-etcd::Response etcd::SyncClient::leases() {
-  return run<etcdv3::AsyncLeaseLeasesAction>(etcdv3::ActionParameters());
-}
+etcd::Response etcd::SyncClient::leases() { return async_.leases().get(); }
 
 etcd::Response etcd::SyncClient::add_member(std::string const& peer_urls,
                                             bool is_learner) {
-  etcdv3::ActionParameters params;
-  std::istringstream iss(peer_urls);
-  std::string peer_url;
-  while (std::getline(iss, peer_url, ',')) {
-    params.peer_urls.push_back(peer_url);
-  }
-  params.is_learner = is_learner;
-  return run<etcdv3::AsyncAddMemberAction>(params);
+  return async_.add_member(peer_urls, is_learner).get();
 }
 
 etcd::Response etcd::SyncClient::list_member() {
-  return run<etcdv3::AsyncListMemberAction>(etcdv3::ActionParameters());
+  return async_.list_member().get();
 }
 
 etcd::Response etcd::SyncClient::remove_member(const uint64_t member_id) {
-  etcdv3::ActionParameters params;
-  params.member_id = member_id;
-  return run<etcdv3::AsyncRemoveMemberAction>(params);
+  return async_.remove_member(member_id).get();
 }
 
 etcd::Response etcd::SyncClient::lock(std::string const& key) {
-  // routines in lock usually will be fast, less than 10 seconds.
-  //
-  // (base on our experiences in vineyard and GraphScope).
-  static const int DEFAULT_LEASE_TTL_FOR_LOCK = 10;
-  return this->lock(key, DEFAULT_LEASE_TTL_FOR_LOCK);
+  return async_.lock(key).get();
 }
 
 etcd::Response etcd::SyncClient::lock(std::string const& key, int lease_ttl) {
-  // grant the lease here, so that a failure is reported as the lock's error
-  // instead of locking with no lease at all
-  Response grant = this->leasegrant(lease_ttl);
-  if (!grant.is_ok()) {
-    return grant;
-  }
-  auto keepalive = std::make_shared<etcd::KeepAlive>(*this, lease_ttl,
-                                                     grant.value().lease());
-  return this->lock_internal(key, keepalive);
-}
-
-etcd::Response etcd::SyncClient::lock_internal(
-    std::string const& key, std::shared_ptr<etcd::KeepAlive> const& keepalive) {
-  const int64_t lease_id = keepalive->Lease();
-  {
-    std::lock_guard<std::mutex> lexical_scope_lock(mutex_for_keepalives);
-    this->keep_alive_for_locks[lease_id] = keepalive;
-  }
-
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.lease_id = lease_id;
-  Response lock_resp = run<etcdv3::AsyncLockAction>(params);
-  // attach the lease id to the lock response
-  lock_resp._value.leaseId = lease_id;
-
-  if (lock_resp.is_ok()) {
-    std::lock_guard<std::mutex> lexical_scope_lock(mutex_for_keepalives);
-    this->leases_for_locks[lock_resp.lock_key()] = lease_id;
-    return lock_resp;
-  }
-
-  // Failed, e.g. on a timeout. etcd may still grant the lock after we gave up
-  // on it: revoking the lease releases it in that case.
-  std::shared_ptr<KeepAlive> unused;
-  {
-    std::lock_guard<std::mutex> lexical_scope_lock(mutex_for_keepalives);
-    auto it = this->keep_alive_for_locks.find(lease_id);
-    if (it != this->keep_alive_for_locks.end()) {
-      unused = std::move(it->second);
-      this->keep_alive_for_locks.erase(it);
-    }
-  }
-  if (unused) {
-    unused->Cancel();
-  }
-  this->leaserevoke(lease_id);
-  return lock_resp;
+  return async_.lock(key, lease_ttl).get();
 }
 
 etcd::Response etcd::SyncClient::lock_with_lease(std::string const& key,
                                                  int64_t lease_id) {
-  etcdv3::ActionParameters params;
-  params.key = key;
-  params.lease_id = lease_id;
-  return run<etcdv3::AsyncLockAction>(params);
+  return async_.lock_with_lease(key, lease_id).get();
 }
 
 etcd::Response etcd::SyncClient::unlock(std::string const& lock_key) {
-  etcdv3::ActionParameters params;
-  params.key = lock_key;
-  Response resp = run<etcdv3::AsyncUnlockAction>(params);
-
-  // For a lock taken by lock(): stop keeping its lease alive, and revoke the
-  // lease (which also releases the lock if the unlock above failed). The
-  // network calls happen outside of the mutex.
-  int64_t lease_id = 0;
-  std::shared_ptr<KeepAlive> keepalive;
-  {
-    std::lock_guard<std::mutex> lexical_scope_lock(mutex_for_keepalives);
-    auto p_lease = this->leases_for_locks.find(lock_key);
-    if (p_lease != this->leases_for_locks.end()) {
-      lease_id = p_lease->second;
-      this->leases_for_locks.erase(p_lease);
-      auto p_keepalive = this->keep_alive_for_locks.find(lease_id);
-      if (p_keepalive != this->keep_alive_for_locks.end()) {
-        keepalive = std::move(p_keepalive->second);
-        this->keep_alive_for_locks.erase(p_keepalive);
-      }
-    }
-  }
-  if (keepalive) {
-    keepalive->Cancel();
-  }
-  if (lease_id != 0) {
-    this->leaserevoke(lease_id);
-  }
-  return resp;
+  return async_.unlock(lock_key).get();
 }
 
 etcd::Response etcd::SyncClient::txn(etcdv3::Transaction const& txn) {
-  return run<etcdv3::AsyncTxnAction>(etcdv3::ActionParameters(), txn);
+  return async_.txn(txn).get();
 }
 
 etcd::Response etcd::SyncClient::campaign(std::string const& name,
                                           int64_t lease_id,
                                           std::string const& value) {
-  etcdv3::ActionParameters params;
-  params.name = name;
-  params.lease_id = lease_id;
-  params.value = value;
-  return run<etcdv3::AsyncCampaignAction>(params);
+  return async_.campaign(name, lease_id, value).get();
 }
 
 etcd::Response etcd::SyncClient::proclaim(std::string const& name,
@@ -629,66 +494,99 @@ etcd::Response etcd::SyncClient::proclaim(std::string const& name,
                                           std::string const& key,
                                           int64_t revision,
                                           std::string const& value) {
-  etcdv3::ActionParameters params;
-  params.name = name;
-  params.lease_id = lease_id;
-  params.key = key;
-  params.revision = revision;
-  params.value = value;
-  return run<etcdv3::AsyncProclaimAction>(params);
+  return async_.proclaim(name, lease_id, key, revision, value).get();
 }
 
 etcd::Response etcd::SyncClient::leader(std::string const& name) {
-  etcdv3::ActionParameters params;
-  params.name = name;
-  return run<etcdv3::AsyncLeaderAction>(params);
-}
-
-std::unique_ptr<etcd::SyncClient::Observer> etcd::SyncClient::observe(
-    std::string const& name) {
-  std::unique_ptr<etcd::SyncClient::Observer> observer(new Observer());
-  etcdv3::ActionParameters params;
-  params.name = name;
-  if (prepare(params, observer->init_error)) {
-    observer->action =
-        std::make_shared<etcdv3::AsyncObserveAction>(std::move(params));
-  }
-  return observer;
+  return async_.leader(name).get();
 }
 
 etcd::Response etcd::SyncClient::resign(std::string const& name,
                                         int64_t lease_id,
                                         std::string const& key,
                                         int64_t revision) {
-  etcdv3::ActionParameters params;
-  params.name = name;
-  params.lease_id = lease_id;
-  params.key = key;
-  params.revision = revision;
-  return run<etcdv3::AsyncResignAction>(params);
+  return async_.resign(name, lease_id, key, revision).get();
 }
 
-std::string etcd::SyncClient::current_auth_token() const {
+// An election observe stream, read on the caller's thread.
+struct etcd::SyncClient::Observer::Stream {
+  std::shared_ptr<detail::Connection> conn;  // keeps the channel alive
+  grpc::ClientContext context;
+  std::unique_ptr<grpc::ClientReader<v3electionpb::LeaderResponse>> reader;
+  // set once the stream has ended: returned by every WaitOnce()
+  bool ended = false;
+  Response error;
+
+  void end(grpc::Status status) {
+    if (status.ok()) {
+      status = grpc::Status(grpc::StatusCode::CANCELLED,
+                            "the election observe stream has ended");
+    }
+    ended = true;
+    error = detail::ResponseAccess::error(status.error_code(),
+                                          status.error_message());
+  }
+};
+
+etcd::SyncClient::Observer::Observer() : stream_(new Stream()) {}
+
+std::unique_ptr<etcd::SyncClient::Observer> etcd::SyncClient::observe(
+    std::string const& name) {
+  std::unique_ptr<Observer> observer(new Observer());
+  Observer::Stream& s = *observer->stream_;
+  s.conn = async_.connection();
+
   std::string token;
-  conn_->auth_token(token, grpc_timeout);
-  return token;
-}
-
-std::shared_ptr<grpc::Channel> etcd::SyncClient::grpc_channel() const {
-  return conn_->stubs()->channel;
+  grpc::Status status = s.conn->auth_token(token, get_grpc_timeout());
+  if (!status.ok()) {
+    s.ended = true;
+    s.error = detail::auth_error(status);
+    return observer;
+  }
+  // n.b.: no deadline: the stream runs until the observer is destroyed
+  detail::add_metadata(s.context, token, false);
+  v3electionpb::LeaderRequest request;
+  request.set_name(name);
+  s.reader = s.conn->stubs()->election->Observe(&s.context, request);
+  return observer;
 }
 
 etcd::SyncClient::Observer::~Observer() {
-  if (this->action != nullptr) {
-    this->action->CancelObserve();
-    this->action = nullptr;
+  Stream& s = *stream_;
+  if (s.reader && !s.ended) {
+    // ends the stream; Finish() then returns right away
+    s.context.TryCancel();
+    s.reader->Finish();
   }
 }
 
 etcd::Response etcd::SyncClient::Observer::WaitOnce() {
-  if (this->action != nullptr) {
-    return Response::create(this->action);
-  } else {
-    return init_error;
+  Stream& s = *stream_;
+  if (s.ended) {
+    return s.error;
   }
+  const auto started_at = std::chrono::high_resolution_clock::now();
+  v3electionpb::LeaderResponse reply;
+  if (!s.reader->Read(&reply)) {
+    s.end(s.reader->Finish());
+    if (s.error.error_code() == grpc::StatusCode::UNAVAILABLE) {
+      s.conn->report_unavailable();
+    }
+    return s.error;
+  }
+  etcdv3::AsyncObserveResponse parsed;
+  parsed.set_action(etcdv3::OBSERVE_ACTION);
+  parsed.ParseResponse(reply);
+  return detail::ResponseAccess::from(parsed,
+                                      detail::duration_till_now(started_at));
+}
+
+std::string etcd::SyncClient::current_auth_token() const {
+  std::string token;
+  async_.connection()->auth_token(token, get_grpc_timeout());
+  return token;
+}
+
+std::shared_ptr<grpc::Channel> etcd::SyncClient::grpc_channel() const {
+  return async_.connection()->stubs()->channel;
 }

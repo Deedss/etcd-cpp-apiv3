@@ -2,7 +2,7 @@
 
 #include "proto/rpc.grpc.pb.h"
 
-#include "v3/Action.hpp"
+#include "v3/Requests.hpp"
 
 namespace etcdv3 {
 

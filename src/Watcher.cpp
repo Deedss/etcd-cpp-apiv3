@@ -1,55 +1,31 @@
 #include "etcd/Watcher.hpp"
 
-#include <condition_variable>
+#include <chrono>
 #include <iostream>
-#include <mutex>
 
+#include <grpcpp/grpcpp.h>
+
+#include "Calls.hpp"
 #include "Connection.hpp"
+#include "ResponseAccess.hpp"
+#include "etcd/AsyncClient.hpp"
 #include "etcd/SyncClient.hpp"
-#include "v3/AsyncGRPC.hpp"
-
-struct etcd::Watcher::EtcdServerStubs {
-  std::shared_ptr<etcd::detail::Connection> conn;
-  // what to watch, for re-creating the watch after the stream broke
-  std::string key, range_end;
-
-  std::mutex mutex;
-  std::condition_variable cv;
-  bool stop = false;                               // Cancel() was called
-  std::shared_ptr<etcdv3::AsyncWatchAction> call;  // the current stream
-  std::string token;                               // auth token of `call`
-
-  // Creates a watch stream that starts at `revision` (0: from now). Returns
-  // the error if there is no valid auth token, `call` is then empty.
-  grpc::Status connect(int64_t revision, bool recursive,
-                       std::shared_ptr<etcdv3::AsyncWatchAction>& call,
-                       std::string& call_token) {
-    call.reset();
-    grpc::Status status = conn->auth_token(call_token);
-    if (!status.ok()) {
-      return status;
-    }
-    auto current = conn->stubs();
-    etcdv3::ActionParameters params;
-    params.auth_token = call_token;
-    // n.b.: watch: no timeout, it runs until cancelled
-    params.key = key;
-    params.range_end = range_end;
-    params.revision = revision;
-    params.withPrefix = recursive;
-    params.watch_stub = current->watch.get();
-    params.stubs_owner = current;
-    call = std::make_shared<etcdv3::AsyncWatchAction>(std::move(params));
-    return grpc::Status::OK;
-  }
-};
-
-void etcd::Watcher::EtcdServerStubsDeleter::operator()(
-    etcd::Watcher::EtcdServerStubs* stubs) {
-  delete stubs;
-}
+#include "etcd/v3/action_constants.hpp"
+#include "proto/rpc.grpc.pb.h"
+#include "v3/Requests.hpp"
+#include "v3/Responses.hpp"
 
 namespace {
+
+// how one watch stream ended
+struct Attempt {
+  bool established = false;  // etcd created the watch
+  bool compacted = false;    // etcd cancelled it: the revision was compacted
+  std::string cancel_reason;  // why etcd cancelled it, if it did
+  grpc::Status status;        // the final status of the stream
+  std::exception_ptr thrown;  // the callback threw this
+};
+
 // errors that reconnecting won't fix
 bool is_permanent(int code) {
   switch (code) {
@@ -64,11 +40,9 @@ bool is_permanent(int code) {
   }
 }
 
-// Whether the watch on `call` ended for good; if so `code` and `message`
-// describe why.
-bool ended_for_good(etcdv3::AsyncWatchAction const& call, int& code,
-                    std::string& message) {
-  std::string const& reason = call.CancelReason();
+// Whether the watch ended for good; if so `code` and `message` say why.
+bool ended_for_good(Attempt const& attempt, int& code, std::string& message) {
+  std::string const& reason = attempt.cancel_reason;
   if (!reason.empty()) {
     // etcd cancelled the watch; without a leader we may get one elsewhere
     if (reason.find("no leader") != std::string::npos) {
@@ -80,176 +54,260 @@ bool ended_for_good(etcdv3::AsyncWatchAction const& call, int& code,
     message = reason;
     return true;
   }
-  if (is_permanent(call.FinalStatus().error_code())) {
-    code = call.FinalStatus().error_code();
-    message = call.FinalStatus().error_message();
+  if (is_permanent(attempt.status.error_code())) {
+    code = attempt.status.error_code();
+    message = attempt.status.error_message();
     return true;
   }
   return false;
 }
+
 }  // namespace
 
+struct etcd::Watcher::State {
+  std::shared_ptr<detail::Connection> conn;
+  // what to watch, for re-creating the watch after the stream broke
+  std::string key, range_end;
+  bool recursive = false;
+  std::function<void(Response)> callback;
+
+  // Cancel() interrupts the stream and the wait before reconnecting
+  detail::StopSignal signal;
+
+  std::promise<bool> promise;
+  std::shared_future<bool> finished = promise.get_future().share();
+
+  // Calls the callback; returns false (with the exception) if it threw.
+  bool deliver(Response const& response, std::exception_ptr& thrown) {
+#ifndef _ETCD_NO_EXCEPTIONS
+    try {
+      callback(response);
+    } catch (...) {
+      thrown = std::current_exception();
+      return false;
+    }
+#else
+    callback(response);
+#endif
+    return true;
+  }
+
+  // Watches on one stream, from `revision` (0: from now) until the stream
+  // ends; `revision` is then where to resume. `ready` is called once etcd has
+  // created the watch.
+  Attempt watch_once(detail::Stubs const& stubs, std::string const& token,
+                     int64_t& revision, std::function<void()> const& ready);
+
+  // the thread: watches, reconnecting as needed, until cancelled or failed
+  void run(int64_t revision, std::shared_ptr<std::promise<void>> ready);
+};
+
+Attempt etcd::Watcher::State::watch_once(detail::Stubs const& stubs,
+                                         std::string const& token,
+                                         int64_t& revision,
+                                         std::function<void()> const& ready) {
+  Attempt attempt;
+  grpc::ClientContext context;
+  // let etcd cancel the watch when the member loses its leader, instead of
+  // silently delivering no events while it is cut off from the cluster
+  detail::add_metadata(context, token, true);
+  signal.attach(&context);
+  auto stream = stubs.watch->Watch(&context);
+
+  etcdserverpb::WatchRequest request;
+  auto create = request.mutable_create_request();
+  etcdv3::detail::make_request_with_ranges(*create, key, range_end, recursive);
+  create->set_prev_kv(true);
+  create->set_start_revision(revision);
+
+  auto started_at = std::chrono::high_resolution_clock::now();
+  auto parse = [&started_at](etcdserverpb::WatchResponse& reply) {
+    etcdv3::AsyncWatchResponse parsed;
+    parsed.set_action(etcdv3::WATCH_ACTION);
+    parsed.set_watch_id(reply.watch_id());
+    parsed.ParseResponse(reply);
+    auto response = detail::ResponseAccess::from(
+        parsed, detail::duration_till_now(started_at));
+    started_at = std::chrono::high_resolution_clock::now();
+    return response;
+  };
+
+  if (stream->Write(request)) {
+    etcdserverpb::WatchResponse reply;
+    while (stream->Read(&reply)) {
+      if (reply.created()) {
+        attempt.established = true;
+        if (revision <= 0) {
+          // watching "from now": everything up to this revision is behind us
+          revision = reply.header().revision() + 1;
+        }
+        ready();
+      }
+      if (reply.events_size() > 0) {
+        // resume after the last event we have seen
+        revision =
+            reply.events(reply.events_size() - 1).kv().mod_revision() + 1;
+      }
+      if (reply.canceled()) {
+        attempt.compacted = reply.compact_revision() != 0;
+        attempt.cancel_reason = reply.cancel_reason();
+        if (attempt.cancel_reason.empty()) {
+          attempt.cancel_reason = attempt.compacted
+                                      ? "required revision has been compacted"
+                                      : "the watch was cancelled by etcd";
+        }
+        if (attempt.compacted) {
+          // the caller must re-sync: tell it from which revision on
+          deliver(parse(reply), attempt.thrown);
+        }
+        context.TryCancel();
+        break;
+      }
+      if (reply.events_size() > 0 &&
+          !deliver(parse(reply), attempt.thrown)) {
+        context.TryCancel();
+        break;
+      }
+    }
+  }
+  attempt.status = stream->Finish();
+  signal.detach();
+  return attempt;
+}
+
+void etcd::Watcher::State::run(int64_t revision,
+                               std::shared_ptr<std::promise<void>> ready) {
+  bool is_ready = false;
+  auto set_ready = [&is_ready, &ready]() {
+    if (!is_ready) {
+      is_ready = true;
+      ready->set_value();
+    }
+  };
+
+  detail::Backoff backoff(std::chrono::milliseconds(100),
+                          std::chrono::seconds(5));
+  Response failure;  // the error that stopped the watcher, if any
+  std::exception_ptr thrown;
+
+  while (!signal.stopped()) {
+    auto stubs = conn->stubs();
+    std::string token;
+    grpc::Status status = signal.token(*conn, *stubs,
+                                       std::chrono::microseconds::zero(), token);
+    if (signal.stopped()) {
+      break;
+    }
+    if (status.ok()) {
+      Attempt attempt = watch_once(*stubs, token, revision, set_ready);
+      if (attempt.thrown) {
+        thrown = attempt.thrown;
+        break;
+      }
+      if (signal.stopped()) {
+        break;
+      }
+      if (attempt.established) {
+        backoff.reset();
+      }
+      if (attempt.compacted) {
+        break;  // the callback has received the error
+      }
+      int code = 0;
+      std::string message;
+      if (ended_for_good(attempt, code, message)) {
+        failure = detail::ResponseAccess::error(code, message);
+        break;
+      }
+      status = attempt.status;
+      if (status.error_code() == grpc::StatusCode::UNAUTHENTICATED) {
+        conn->invalidate_token(token);
+      }
+    } else if (is_permanent(status.error_code())) {
+      // e.g. wrong username or password
+      failure = detail::auth_error(status);
+      break;
+    }
+    if (status.error_code() == grpc::StatusCode::UNAVAILABLE) {
+      conn->report_unavailable();
+    }
+    // the constructor doesn't need to wait for the next attempt
+    set_ready();
+
+#ifndef NDEBUG
+    std::cerr << "[warn] watch on '" << key
+              << "' was interrupted, reconnecting from revision " << revision
+              << std::endl;
+#endif
+    if (signal.wait_for(backoff.next())) {
+      break;
+    }
+  }
+
+  set_ready();
+  if (!thrown && failure.error_code() != 0) {
+    deliver(failure, thrown);
+  }
+  if (thrown) {
+    promise.set_exception(thrown);
+  } else {
+    promise.set_value(signal.stopped());
+  }
+}
+
 etcd::Watcher::Watcher(SyncClient const& client, std::string const& key,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback, bool recursive)
-    : Watcher(client, key, -1, callback, wait_callback, recursive) {}
+                       std::function<void(Response)> callback, bool recursive)
+    : Watcher(client, key, -1, callback, recursive) {}
 
 etcd::Watcher::Watcher(SyncClient const& client, std::string const& key,
                        std::string const& range_end,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback)
-    : Watcher(client, key, range_end, -1, callback, wait_callback) {}
+                       std::function<void(Response)> callback)
+    : Watcher(client, key, range_end, -1, callback) {}
 
 etcd::Watcher::Watcher(SyncClient const& client, std::string const& key,
                        int64_t fromIndex,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback, bool recursive)
-    : wait_callback(wait_callback), fromIndex(fromIndex), recursive(recursive) {
-  stubs.reset(new EtcdServerStubs{});
-  stubs->conn = client.conn_;
-  doWatch(key, "", callback);
+                       std::function<void(Response)> callback, bool recursive) {
+  doWatch(client, key, "", fromIndex, recursive, callback);
 }
 
 etcd::Watcher::Watcher(SyncClient const& client, std::string const& key,
                        std::string const& range_end, int64_t fromIndex,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback)
-    : wait_callback(wait_callback), fromIndex(fromIndex), recursive(false) {
-  stubs.reset(new EtcdServerStubs{});
-  stubs->conn = client.conn_;
-  doWatch(key, range_end, callback);
+                       std::function<void(Response)> callback) {
+  doWatch(client, key, range_end, fromIndex, false, callback);
 }
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& key,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback, bool recursive)
-    : Watcher(address, key, -1, callback, wait_callback, recursive) {}
+                       std::function<void(Response)> callback, bool recursive)
+    : Watcher(address, key, -1, callback, recursive) {}
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& key,
                        std::string const& range_end,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback)
-    : Watcher(address, key, range_end, -1, callback, wait_callback) {}
+                       std::function<void(Response)> callback)
+    : Watcher(address, key, range_end, -1, callback) {}
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& key,
                        int64_t fromIndex,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback, bool recursive)
-    : Watcher(SyncClient(address), key, fromIndex, callback, wait_callback,
-              recursive) {}
+                       std::function<void(Response)> callback, bool recursive)
+    : Watcher(SyncClient(address), key, fromIndex, callback, recursive) {}
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& key,
                        std::string const& range_end, int64_t fromIndex,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback)
-    : Watcher(SyncClient(address), key, range_end, fromIndex, callback,
-              wait_callback) {}
+                       std::function<void(Response)> callback)
+    : Watcher(SyncClient(address), key, range_end, fromIndex, callback) {}
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& username,
                        std::string const& password, std::string const& key,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback, bool recursive,
+                       std::function<void(Response)> callback, bool recursive,
                        int const auth_token_ttl)
-    : Watcher(address, username, password, key, -1, callback, wait_callback,
-              recursive, auth_token_ttl) {}
+    : Watcher(address, username, password, key, -1, callback, recursive,
+              auth_token_ttl) {}
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& username,
                        std::string const& password, std::string const& key,
                        std::string const& range_end,
                        std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback,
                        int const auth_token_ttl)
     : Watcher(address, username, password, key, range_end, -1, callback,
-              wait_callback, auth_token_ttl) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& username,
-                       std::string const& password, std::string const& key,
-                       int64_t fromIndex,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback, bool recursive,
-                       int const auth_token_ttl)
-    : Watcher(SyncClient(address, username, password, auth_token_ttl), key,
-              fromIndex, callback, wait_callback, recursive) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& username,
-                       std::string const& password, std::string const& key,
-                       std::string const& range_end, int64_t fromIndex,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback,
-                       int const auth_token_ttl)
-    : Watcher(SyncClient(address, username, password, auth_token_ttl), key,
-              range_end, fromIndex, callback, wait_callback) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& ca,
-                       std::string const& cert, std::string const& privkey,
-                       std::string const& key, int64_t fromIndex,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback, bool recursive,
-                       std::string const& target_name_override)
-    : Watcher(SyncClient(address, ca, cert, privkey, target_name_override), key,
-              fromIndex, callback, wait_callback, recursive) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& ca,
-                       std::string const& cert, std::string const& privkey,
-                       std::string const& key, std::string const& range_end,
-                       int64_t fromIndex,
-                       std::function<void(Response)> callback,
-                       std::function<void(bool)> wait_callback,
-                       std::string const& target_name_override)
-    : Watcher(SyncClient(address, ca, cert, privkey, target_name_override), key,
-              range_end, fromIndex, callback, wait_callback) {}
-
-etcd::Watcher::Watcher(SyncClient const& client, std::string const& key,
-                       std::function<void(Response)> callback, bool recursive)
-    : Watcher(client, key, callback, nullptr, recursive) {}
-
-etcd::Watcher::Watcher(SyncClient const& client, std::string const& key,
-                       std::string const& range_end,
-                       std::function<void(Response)> callback)
-    : Watcher(client, key, range_end, callback, nullptr) {}
-
-etcd::Watcher::Watcher(SyncClient const& client, std::string const& key,
-                       int64_t fromIndex,
-                       std::function<void(Response)> callback, bool recursive)
-    : Watcher(client, key, fromIndex, callback, nullptr, recursive) {}
-
-etcd::Watcher::Watcher(SyncClient const& client, std::string const& key,
-                       std::string const& range_end, int64_t fromIndex,
-                       std::function<void(Response)> callback)
-    : Watcher(client, key, range_end, fromIndex, callback, nullptr) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& key,
-                       std::function<void(Response)> callback, bool recursive)
-    : Watcher(address, key, callback, nullptr, recursive) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& key,
-                       std::string const& range_end,
-                       std::function<void(Response)> callback)
-    : Watcher(address, key, range_end, callback, nullptr) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& key,
-                       int64_t fromIndex,
-                       std::function<void(Response)> callback, bool recursive)
-    : Watcher(address, key, fromIndex, callback, nullptr, recursive) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& key,
-                       std::string const& range_end, int64_t fromIndex,
-                       std::function<void(Response)> callback)
-    : Watcher(address, key, range_end, fromIndex, callback, nullptr) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& username,
-                       std::string const& password, std::string const& key,
-                       std::function<void(Response)> callback, bool recursive,
-                       int const auth_token_ttl)
-    : Watcher(address, username, password, key, callback, nullptr, recursive,
-              auth_token_ttl) {}
-
-etcd::Watcher::Watcher(std::string const& address, std::string const& username,
-                       std::string const& password, std::string const& key,
-                       std::string const& range_end,
-                       std::function<void(Response)> callback,
-                       int const auth_token_ttl)
-    : Watcher(address, username, password, key, range_end, callback, nullptr,
               auth_token_ttl) {}
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& username,
@@ -257,24 +315,24 @@ etcd::Watcher::Watcher(std::string const& address, std::string const& username,
                        int64_t fromIndex,
                        std::function<void(Response)> callback, bool recursive,
                        int const auth_token_ttl)
-    : Watcher(address, username, password, key, fromIndex, callback, nullptr,
-              recursive, auth_token_ttl) {}
+    : Watcher(SyncClient(address, username, password, auth_token_ttl), key,
+              fromIndex, callback, recursive) {}
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& username,
                        std::string const& password, std::string const& key,
                        std::string const& range_end, int64_t fromIndex,
                        std::function<void(Response)> callback,
                        int const auth_token_ttl)
-    : Watcher(address, username, password, key, range_end, fromIndex, callback,
-              nullptr, auth_token_ttl) {}
+    : Watcher(SyncClient(address, username, password, auth_token_ttl), key,
+              range_end, fromIndex, callback) {}
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& ca,
                        std::string const& cert, std::string const& privkey,
                        std::string const& key, int64_t fromIndex,
                        std::function<void(Response)> callback, bool recursive,
                        std::string const& target_name_override)
-    : Watcher(address, ca, cert, privkey, key, fromIndex, callback, nullptr,
-              recursive, target_name_override) {}
+    : Watcher(SyncClient(address, ca, cert, privkey, target_name_override), key,
+              fromIndex, callback, recursive) {}
 
 etcd::Watcher::Watcher(std::string const& address, std::string const& ca,
                        std::string const& cert, std::string const& privkey,
@@ -282,167 +340,57 @@ etcd::Watcher::Watcher(std::string const& address, std::string const& ca,
                        int64_t fromIndex,
                        std::function<void(Response)> callback,
                        std::string const& target_name_override)
-    : Watcher(address, ca, cert, privkey, key, range_end, fromIndex, callback,
-              nullptr, target_name_override) {}
+    : Watcher(SyncClient(address, ca, cert, privkey, target_name_override), key,
+              range_end, fromIndex, callback) {}
 
 etcd::Watcher::~Watcher() { this->Cancel(); }
 
-bool etcd::Watcher::Wait() {
-  if (!cancelled.exchange(true)) {
-    if (task_.joinable()) {
-      task_.join();
-    }
-  }
-  std::lock_guard<std::mutex> lock(stubs->mutex);
-  return stubs->stop;
+void etcd::Watcher::doWatch(SyncClient const& client, std::string const& key,
+                            std::string const& range_end, int64_t fromIndex,
+                            bool recursive,
+                            std::function<void(Response)> callback) {
+  AsyncClient async = client.async();
+  state_ = std::make_shared<State>();
+  worker_.reset(new detail::Worker());
+  state_->conn = async.connection();
+  state_->key = key;
+  state_->range_end = range_end;
+  state_->recursive = recursive;
+  state_->callback = callback;
+
+  auto ready = std::make_shared<std::promise<void>>();
+  auto created = ready->get_future();
+  auto state = state_;
+  const int64_t revision = fromIndex > 0 ? fromIndex : 0;
+  // the thread co-owns the state: it may outlive the Watcher, e.g. when the
+  // callback destroys it
+  worker_->start([state, revision, ready]() { state->run(revision, ready); });
+
+  // Wait until etcd has created the watch, so that changes made after the
+  // constructor returns are seen. If etcd can't be reached, the thread keeps
+  // trying in the background.
+  const auto timeout = async.get_grpc_timeout();
+  created.wait_for(timeout > std::chrono::microseconds::zero()
+                       ? timeout
+                       : std::chrono::microseconds(std::chrono::seconds(5)));
 }
 
-bool etcd::Watcher::Wait(std::function<void(bool)> callback) {
-  if (wait_callback == nullptr) {
-    wait_callback = callback;
-    return true;
-  } else {
-#ifndef NDEBUG
-    std::cerr
-        << "[warn] failed to set a asynchronous wait callback since it has "
-           "already been set"
-        << std::endl;
-#endif
-    return false;
+bool etcd::Watcher::Wait() {
+  if (!worker_->on_thread()) {
+    state_->finished.wait();
   }
+  return state_->signal.stopped();
+}
+
+std::shared_future<bool> etcd::Watcher::Finished() const {
+  return state_->finished;
 }
 
 bool etcd::Watcher::Cancel() {
-  {
-    std::lock_guard<std::mutex> lock(stubs->mutex);
-    stubs->stop = true;
-    if (stubs->call) {
-      stubs->call->CancelWatch();
-    }
-  }
-  // wake the thread if it's waiting to reconnect
-  stubs->cv.notify_all();
-  return this->Wait();
+  state_->signal.stop();
+  // (detaches instead if called from the callback, on the thread itself)
+  worker_->finish();
+  return true;
 }
 
-bool etcd::Watcher::Cancelled() const {
-  std::lock_guard<std::mutex> lock(stubs->mutex);
-  return cancelled.load() || stubs->stop;
-}
-
-void etcd::Watcher::doWatch(std::string const& key,
-                            std::string const& range_end,
-                            std::function<void(Response)> callback) {
-  cancelled.store(false);
-  stubs->key = key;
-  stubs->range_end = range_end;
-  const int64_t start_revision = fromIndex >= 0 ? fromIndex : 0;
-
-  // Create the first stream here, so that the watch is in place when the
-  // constructor returns (if etcd is reachable; otherwise the thread retries).
-  grpc::Status first_status =
-      stubs->connect(start_revision, recursive, stubs->call, stubs->token);
-
-  task_ = std::thread([this, callback, start_revision, first_status]() {
-    EtcdServerStubs& s = *stubs;
-    detail::Backoff backoff(std::chrono::milliseconds(100),
-                            std::chrono::seconds(5));
-    int64_t revision = start_revision;
-    grpc::Status connect_status = first_status;
-    bool failed = false;  // stopped by an error that retrying won't fix
-    Response failure;
-
-    while (true) {
-      std::shared_ptr<etcdv3::AsyncWatchAction> call;
-      std::string token;
-      {
-        std::lock_guard<std::mutex> lock(s.mutex);
-        call = s.call;
-        token = s.token;
-      }
-      if (call) {
-        call->waitForResponse(callback);
-        if (call->Established()) {
-          backoff.reset();
-        }
-        if (call->NextRevision() > 0) {
-          // resume after the last event we have seen
-          revision = call->NextRevision();
-        }
-      }
-      {
-        std::lock_guard<std::mutex> lock(s.mutex);
-        if (s.stop) {
-          break;
-        }
-      }
-
-      if (call) {
-        if (call->Compacted()) {
-          // the callback has received the error: the caller must re-sync
-          failed = true;
-          break;
-        }
-        int code = 0;
-        std::string message;
-        if (ended_for_good(*call, code, message)) {
-          failed = true;
-          failure = Response(code, message);
-          break;
-        }
-        const int status_code = call->FinalStatus().error_code();
-        if (status_code == grpc::StatusCode::UNAUTHENTICATED) {
-          s.conn->invalidate_token(token);
-        } else if (status_code == grpc::StatusCode::UNAVAILABLE) {
-          s.conn->report_unavailable();
-        }
-      } else if (is_permanent(connect_status.error_code())) {
-        // e.g. wrong username or password
-        failed = true;
-        failure = Response(connect_status.error_code(),
-                           "etcd authentication failed: " +
-                               connect_status.error_message());
-        break;
-      }
-
-#ifndef NDEBUG
-      std::cerr << "[warn] watch on '" << s.key
-                << "' was interrupted, reconnecting from revision "
-                << revision << std::endl;
-#endif
-      {
-        std::unique_lock<std::mutex> lock(s.mutex);
-        if (s.cv.wait_for(lock, backoff.next(), [&s]() { return s.stop; })) {
-          break;
-        }
-      }
-      std::shared_ptr<etcdv3::AsyncWatchAction> next;
-      std::string next_token;
-      connect_status = s.connect(revision, recursive, next, next_token);
-      {
-        std::lock_guard<std::mutex> lock(s.mutex);
-        if (s.stop) {
-          break;  // `next` is cancelled as it goes out of scope
-        }
-        s.call = next;
-        s.token = next_token;
-      }
-    }
-
-    if (failed && failure.error_code() != 0) {
-      callback(failure);
-    }
-    if (wait_callback != nullptr) {
-      // issue the callback in another thread (detached) to avoid deadlock
-      bool cancelled;
-      {
-        std::lock_guard<std::mutex> lock(s.mutex);
-        cancelled = s.stop;
-      }
-      std::function<void(bool)> wait_callback = this->wait_callback;
-      std::thread canceller(
-          [wait_callback, cancelled]() { wait_callback(cancelled); });
-      canceller.detach();
-    }
-  });
-}
+bool etcd::Watcher::Cancelled() const { return state_->signal.stopped(); }

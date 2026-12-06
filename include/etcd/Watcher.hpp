@@ -1,14 +1,21 @@
 #ifndef __ETCD_WATCHER_HPP__
 #define __ETCD_WATCHER_HPP__
 
-#include <atomic>
+#include <cstdint>
 #include <functional>
+#include <future>
+#include <memory>
 #include <string>
-#include <thread>
+#include <thread>  // not needed here, kept for code that relied on it
 
 #include "etcd/Response.hpp"
 
 namespace etcd {
+class SyncClient;
+namespace detail {
+class Worker;
+}  // namespace detail
+
 /**
  * Watches a key or a range of keys in a background thread, and passes every
  * response with events to the callback.
@@ -23,7 +30,10 @@ namespace etcd {
  *  - etcd refuses the watch (e.g. permission denied) or authentication fails:
  *    the callback receives a response with the error
  *
- * The wait callback (and Wait()) then report how it ended: true if cancelled.
+ * Wait() and Finished() tell when and how it stopped. The callbacks run on the
+ * watcher's own thread, one at a time; a callback may cancel or destroy the
+ * watcher. If a callback throws, the watcher stops and Finished() holds the
+ * exception.
  */
 class Watcher {
  public:
@@ -73,95 +83,31 @@ class Watcher {
           int64_t fromIndex, std::function<void(Response)> callback,
           std::string const& target_name_override = "");
 
-  Watcher(SyncClient const& client, std::string const& key,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback, bool recursive = false);
-  Watcher(SyncClient const& client, std::string const& key,
-          std::string const& range_end, std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback);
-  Watcher(SyncClient const& client, std::string const& key, int64_t fromIndex,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback, bool recursive = false);
-  Watcher(SyncClient const& client, std::string const& key,
-          std::string const& range_end, int64_t fromIndex,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback);
-  Watcher(std::string const& address, std::string const& key,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback, bool recursive = false);
-  Watcher(std::string const& address, std::string const& key,
-          std::string const& range_end, std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback);
-  Watcher(std::string const& address, std::string const& key, int64_t fromIndex,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback, bool recursive = false);
-  Watcher(std::string const& address, std::string const& key,
-          std::string const& range_end, int64_t fromIndex,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback);
-  Watcher(std::string const& address, std::string const& username,
-          std::string const& password, std::string const& key,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback, bool recursive = false,
-          int const auth_token_ttl = 300);
-  Watcher(std::string const& address, std::string const& username,
-          std::string const& password, std::string const& key,
-          std::string const& range_end, std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback,
-          int const auth_token_ttl = 300);
-  Watcher(std::string const& address, std::string const& username,
-          std::string const& password, std::string const& key,
-          int64_t fromIndex, std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback, bool recursive = false,
-          int const auth_token_ttl = 300);
-  Watcher(std::string const& address, std::string const& username,
-          std::string const& password, std::string const& key,
-          std::string const& range_end, int64_t fromIndex,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback,
-          int const auth_token_ttl = 300);
-  Watcher(std::string const& address, std::string const& ca,
-          std::string const& cert, std::string const& privkey,
-          std::string const& key, int64_t fromIndex,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback, bool recursive = false,
-          std::string const& target_name_override = "");
-  Watcher(std::string const& address, std::string const& ca,
-          std::string const& cert, std::string const& privkey,
-          std::string const& key, std::string const& range_end,
-          int64_t fromIndex, std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback,
-          std::string const& target_name_override = "");
-
   Watcher(Watcher const&) = delete;
   Watcher(Watcher&&) = delete;
 
   /**
    * Wait until the watcher has stopped: it was cancelled, or failed with an
    * error that reconnecting can't fix. A broken connection doesn't stop it;
-   * it reconnects instead.
+   * it reconnects instead. Called from the watcher's own callback, it returns
+   * right away.
    *
-   * Returns true if the watcher is been normally cancelled, otherwise false.
+   * Returns true if the watcher has been cancelled.
    */
   bool Wait();
 
   /**
-   * An async wait, the callback will be called when the task has been stopped.
-   *
-   * The callback parameter would be true if the watch is been normally
-   * cancelled.
-   *
-   * Note that you shouldn't use the watcher itself inside the `Wait()` callback
-   * as the callback will be invoked in a separate **detached** thread where the
-   * watcher may have been destroyed.
-   *
-   * @return true if the callback has been set successfully (no existing
-   * callback).
+   * Becomes ready when the watcher stops, with the same value Wait() returns,
+   * or with the exception that a callback threw. Use it to be told when the
+   * watcher stops without blocking a thread, e.g. by polling with
+   * wait_for(), or to wait with a timeout.
    */
-  bool Wait(std::function<void(bool)> callback);
+  std::shared_future<bool> Finished() const;
 
   /**
-   * Stop the watching action.
+   * Stop watching, and wait for the watcher's thread to finish (unless called
+   * from the watcher's own callback). Safe to call more than once, from any
+   * thread. Returns true.
    */
   bool Cancel();
 
@@ -172,28 +118,15 @@ class Watcher {
 
   ~Watcher();
 
- protected:
-  void doWatch(std::string const& key, std::string const& range_end,
-               std::function<void(Response)> callback);
-
-  std::function<void(Response)> callback;
-  std::function<void(bool)> wait_callback;
-
-  // Don't use `pplx::task` to avoid sharing thread pool with other actions on
-  // the client to avoid any potential blocking, which may block the keepalive
-  // loop and evict the lease.
-  std::thread task_;
-
-  struct EtcdServerStubs;
-  struct EtcdServerStubsDeleter {
-    void operator()(etcd::Watcher::EtcdServerStubs* stubs);
-  };
-  std::unique_ptr<EtcdServerStubs, EtcdServerStubsDeleter> stubs;
-
  private:
-  int64_t fromIndex;
-  bool recursive;
-  std::atomic_bool cancelled;
+  void doWatch(SyncClient const& client, std::string const& key,
+               std::string const& range_end, int64_t fromIndex,
+               bool recursive, std::function<void(Response)> callback);
+
+  // shared with the watcher's thread
+  struct State;
+  std::shared_ptr<State> state_;
+  std::unique_ptr<detail::Worker> worker_;
 };
 }  // namespace etcd
 

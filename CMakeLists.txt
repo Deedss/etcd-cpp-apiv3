@@ -20,8 +20,8 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # --- dependencies ------------------------------------------------------------
 find_package(gRPC CONFIG REQUIRED)
-if(gRPC_VERSION VERSION_LESS 1.32)
-  message(FATAL_ERROR "etcd-cpp-api needs gRPC >= 1.32, found ${gRPC_VERSION}")
+if(gRPC_VERSION VERSION_LESS 1.48)
+  message(FATAL_ERROR "etcd-cpp-api needs gRPC >= 1.48, found ${gRPC_VERSION}")
 endif()
 if(NOT TARGET protobuf::libprotobuf OR NOT TARGET protobuf::protoc)
   find_package(Protobuf REQUIRED)
