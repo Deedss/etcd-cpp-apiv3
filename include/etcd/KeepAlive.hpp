@@ -14,25 +14,25 @@
 #include "etcd/SyncClient.hpp"
 
 namespace etcd {
-// forward declaration to avoid header/library dependency
-class Client;
-
 /**
- * If ID is set to 0, the library will choose an ID, and can be accessed from
- * ".Lease()".
+ * Keeps a lease alive in a background thread.
+ *
+ * If ID is set to 0, the library grants a lease with the given TTL, and its ID
+ * can be accessed from ".Lease()" (0 if the grant failed; the error is then
+ * reported like any other failure: through the handler and Check()).
+ *
+ * The lease is refreshed every TTL/3. When a refresh fails, e.g. because etcd
+ * restarted or the connection broke, it reconnects and retries until the
+ * lease would have expired; only then is the failure reported.
  */
 class KeepAlive {
  public:
-  KeepAlive(Client const& client, int ttl, int64_t lease_id = 0);
   KeepAlive(SyncClient const& client, int ttl, int64_t lease_id = 0);
   KeepAlive(std::string const& address, int ttl, int64_t lease_id = 0);
   KeepAlive(std::string const& address, std::string const& username,
             std::string const& password, int ttl, int64_t lease_id = 0,
             int const auth_token_ttl = 300);
 
-  KeepAlive(Client const& client,
-            std::function<void(std::exception_ptr)> const& handler, int ttl,
-            int64_t lease_id = 0);
   KeepAlive(SyncClient const& client,
             std::function<void(std::exception_ptr)> const& handler, int ttl,
             int64_t lease_id = 0);
@@ -67,12 +67,13 @@ class KeepAlive {
   void Check();
 
   /**
-   * Set a timeout value for grpc operations.
+   * Set a timeout value for each lease refresh. Without one, a refresh times
+   * out after TTL/3 (at least 1 and at most 5 seconds).
    */
-  template <typename Rep = std::micro>
-  void set_grpc_timeout(std::chrono::duration<Rep> const& timeout) {
+  template <typename Rep, typename Period>
+  void set_grpc_timeout(std::chrono::duration<Rep, Period> const& timeout) {
     this->grpc_timeout =
-        std::chrono::duration_cast<std::chrono::milliseconds>(timeout);
+        std::chrono::duration_cast<std::chrono::microseconds>(timeout);
   }
 
   /**
@@ -97,6 +98,14 @@ class KeepAlive {
   std::unique_ptr<EtcdServerStubs, EtcdServerStubsDeleter> stubs;
 
  private:
+  // grant the lease if needed and start the refresh thread
+  void start(SyncClient const& client);
+  // One refresh, over the current keep-alive stream or a new one. Returns an
+  // error message on failure; `expired` tells whether the lease is gone.
+  // Must be called with `mutex_for_refresh_` held.
+  std::string refresh_attempt(int64_t& new_ttl, bool& expired);
+  std::chrono::microseconds refresh_timeout() const;
+
   // error handling
   std::exception_ptr eptr_;
   std::function<void(std::exception_ptr)> handler_;

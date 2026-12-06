@@ -21,7 +21,6 @@ namespace etcd {
 class Value;
 class Event;
 class Response;
-class Client;
 class SyncClient;
 
 /**
@@ -68,7 +67,6 @@ class Value {
   int64_t lease() const;
 
  protected:
-  friend class Client;
   friend class SyncClient;
   friend class Response;
   friend class BaseResponse;  // deliberately done since Value class will be

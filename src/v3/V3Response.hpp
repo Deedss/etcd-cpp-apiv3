@@ -55,9 +55,9 @@ class V3Response {
   std::vector<mvccpb::Event> events;  // for watch
 
   // cluster metadata
-  uint64_t cluster_id;
-  uint64_t member_id;
-  uint64_t raft_term;
+  uint64_t cluster_id = 0;
+  uint64_t member_id = 0;
+  uint64_t raft_term = 0;
 
   // for lease list
   std::vector<int64_t> leases;

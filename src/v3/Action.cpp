@@ -1,32 +1,23 @@
 #include "v3/Action.hpp"
-#include <grpc/support/log.h>
 #include <grpcpp/support/status.h>
 #include "etcd/v3/action_constants.hpp"
 #include <cstdlib>
 
-#ifndef GPR_ASSERT
-#define GPR_ASSERT(x)                                             \
-  if (!(x)) {                                                     \
-    fprintf(stderr, "%s:%d assert failed\n", __FILE__, __LINE__); \
-    abort();                                                      \
-}
-#endif
-
-etcdv3::Action::Action(etcdv3::ActionParameters const& params) {
+etcdv3::Action::Action(etcdv3::ActionParameters const& params,
+                       bool apply_deadline) {
   parameters = params;
-  this->InitAction();
+  this->InitAction(apply_deadline);
 }
 
-etcdv3::Action::Action(etcdv3::ActionParameters&& params) {
+etcdv3::Action::Action(etcdv3::ActionParameters&& params,
+                       bool apply_deadline) {
   parameters = std::move(params);
-  this->InitAction();
+  this->InitAction(apply_deadline);
 }
 
 etcdv3::Action::~Action() {
-  cq_.Shutdown();
-
-  // cancel on-the-fly calls
-  context.TryCancel();
+  // a no-op for calls that already finished, and frees those that didn't
+  ShutdownAndDrain();
 }
 
 void etcdv3::Action::ShutdownAndDrain() {
@@ -43,27 +34,18 @@ void etcdv3::Action::ShutdownAndDrain() {
   status = saved_status;
 }
 
-void etcdv3::Action::InitAction() {
+void etcdv3::Action::InitAction(bool apply_deadline) {
   if (!parameters.auth_token.empty()) {
     // use `token` as the key, see:
     //
     //  etcd/etcdserver/api/v3rpc/rpctypes/metadatafields.go
     context.AddMetadata("token", parameters.auth_token);
   }
+  if (apply_deadline && parameters.has_grpc_timeout()) {
+    // a deadline on the call itself, so etcd stops working on it as well
+    context.set_deadline(parameters.grpc_deadline());
+  }
   start_timepoint = std::chrono::high_resolution_clock::now();
-}
-
-etcdv3::ActionParameters::ActionParameters() {
-  withPrefix = false;
-  revision = 0;
-  old_revision = 0;
-  lease_id = 0;
-  ttl = 0;
-  keys_only = false;
-  count_only = false;
-  kv_stub = NULL;
-  watch_stub = NULL;
-  lease_stub = NULL;
 }
 
 bool etcdv3::ActionParameters::has_grpc_timeout() const {
@@ -91,43 +73,59 @@ void etcdv3::ActionParameters::dump(std::ostream& os) const {
   os << "  value:         " << value << std::endl;
   os << "  old_value:     " << old_value << std::endl;
   os << "  auth_token:    " << auth_token << std::endl;
-  os << "  grpc_timeout:  " << grpc_timeout.count() << "(ms)" << std::endl;
+  os << "  grpc_timeout:  " << grpc_timeout.count() << "(us)" << std::endl;
 }
 
 void etcdv3::Action::waitForResponse() {
-  void* got_tag;
+  // Unary calls: the deadline (if any) is set on the context, so gRPC itself
+  // completes the call with DEADLINE_EXCEEDED when it passes.
+  void* got_tag = nullptr;
   bool ok = false;
+  if (!cq_.Next(&got_tag, &ok)) {
+    status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                          "gRPC completion queue already shut down");
+    return;
+  }
+  if (!ok || got_tag != (void*) this) {
+    status = grpc::Status(grpc::StatusCode::ABORTED,
+                          "Failed to execute the action: not ok or invalid tag");
+    ShutdownAndDrain();
+  }
+}
 
+bool etcdv3::Action::waitForTag(void* tag, char const* what, bool* closed) {
+  void* got_tag = nullptr;
+  bool ok = false;
+  if (closed) {
+    *closed = false;
+  }
   if (parameters.has_grpc_timeout()) {
     switch (cq_.AsyncNext(&got_tag, &ok, parameters.grpc_deadline())) {
-    case CompletionQueue::NextStatus::TIMEOUT: {
-      status =
-          grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "gRPC timeout");
+    case CompletionQueue::NextStatus::TIMEOUT:
+      status = grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED,
+                            std::string("gRPC timeout while ") + what);
+      return false;
+    case CompletionQueue::NextStatus::SHUTDOWN:
+      status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                            std::string("gRPC already shutdown while ") + what);
+      return false;
+    case CompletionQueue::NextStatus::GOT_EVENT:
       break;
     }
-    case CompletionQueue::NextStatus::SHUTDOWN: {
-      status =
-          grpc::Status(grpc::StatusCode::UNAVAILABLE, "gRPC already shutdown");
-      break;
-    }
-    case CompletionQueue::NextStatus::GOT_EVENT: {
-      if (!ok) {
-        status =
-            grpc::Status(grpc::StatusCode::ABORTED,
-                         "Failed to execute the action: not ok or invalid tag");
-      }
-      break;
-    }
-    }
-    if (!status.ok()) {
-      // the call may still be in flight (e.g. after a timeout): cancel it and
-      // drain the queue so gRPC can free it
-      ShutdownAndDrain();
-    }
-  } else {
-    cq_.Next(&got_tag, &ok);
-    GPR_ASSERT(got_tag == (void*) this);
+  } else if (!cq_.Next(&got_tag, &ok)) {
+    status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                          std::string("gRPC already shutdown while ") + what);
+    return false;
   }
+  if (!ok || got_tag != tag) {
+    if (closed) {
+      *closed = !ok;
+    }
+    status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                          std::string("the stream was closed while ") + what);
+    return false;
+  }
+  return true;
 }
 
 const std::chrono::high_resolution_clock::time_point

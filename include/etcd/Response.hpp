@@ -86,8 +86,6 @@ class Response {
 
   Response();
 
-  Response(const Response&);
-
   /**
    * Returns the error code received from the etcd server. In case of success
    * the error code is 0.
@@ -220,9 +218,9 @@ class Response {
   Response(int error_code, std::string const& error_message);
   Response(int error_code, char const* error_message);
 
-  int _error_code;
+  int _error_code = 0;
   std::string _error_message;
-  int64_t _index;
+  int64_t _index = 0;
   std::string _action;
   Value _value;
   Value _prev_value;
@@ -235,12 +233,12 @@ class Response {
   std::vector<Event> _events;      // for watch
   // execute duration (in microseconds), during the action created and response
   // parsed
-  std::chrono::microseconds _duration;
+  std::chrono::microseconds _duration = std::chrono::microseconds::zero();
 
   // cluster metadata
-  uint64_t _cluster_id;
-  uint64_t _member_id;
-  uint64_t _raft_term;
+  uint64_t _cluster_id = 0;
+  uint64_t _member_id = 0;
+  uint64_t _raft_term = 0;
 
   // for lease list
   std::vector<int64_t> _leases;
@@ -248,7 +246,6 @@ class Response {
   // for member list
   std::vector<etcdv3::Member> _members;
 
-  friend class Client;
   friend class SyncClient;
   friend class KeepAlive;
   friend class Watcher;

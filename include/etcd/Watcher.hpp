@@ -9,26 +9,30 @@
 #include "etcd/Response.hpp"
 
 namespace etcd {
-// forward declaration to avoid header/library dependency
-class Client;
-
+/**
+ * Watches a key or a range of keys in a background thread, and passes every
+ * response with events to the callback.
+ *
+ * When the watch stream breaks (etcd restarted, the connection was lost, the
+ * etcd member lost its leader), the watcher reconnects with backoff and
+ * resumes after the last revision it saw, so no events are lost or repeated.
+ * It only stops when cancelled, or on an error that retrying can't fix:
+ *
+ *  - the revision to resume from has been compacted: the callback receives a
+ *    response with error code OUT_OF_RANGE (see compact_revision())
+ *  - etcd refuses the watch (e.g. permission denied) or authentication fails:
+ *    the callback receives a response with the error
+ *
+ * The wait callback (and Wait()) then report how it ended: true if cancelled.
+ */
 class Watcher {
  public:
-  Watcher(Client const& client, std::string const& key,
-          std::function<void(Response)> callback, bool recursive = false);
   Watcher(SyncClient const& client, std::string const& key,
           std::function<void(Response)> callback, bool recursive = false);
-  Watcher(Client const& client, std::string const& key,
-          std::string const& range_end, std::function<void(Response)> callback);
   Watcher(SyncClient const& client, std::string const& key,
           std::string const& range_end, std::function<void(Response)> callback);
-  Watcher(Client const& client, std::string const& key, int64_t fromIndex,
-          std::function<void(Response)> callback, bool recursive = false);
   Watcher(SyncClient const& client, std::string const& key, int64_t fromIndex,
           std::function<void(Response)> callback, bool recursive = false);
-  Watcher(Client const& client, std::string const& key,
-          std::string const& range_end, int64_t fromIndex,
-          std::function<void(Response)> callback);
   Watcher(SyncClient const& client, std::string const& key,
           std::string const& range_end, int64_t fromIndex,
           std::function<void(Response)> callback);
@@ -69,28 +73,15 @@ class Watcher {
           int64_t fromIndex, std::function<void(Response)> callback,
           std::string const& target_name_override = "");
 
-  Watcher(Client const& client, std::string const& key,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback, bool recursive = false);
   Watcher(SyncClient const& client, std::string const& key,
           std::function<void(Response)> callback,
           std::function<void(bool)> wait_callback, bool recursive = false);
-  Watcher(Client const& client, std::string const& key,
-          std::string const& range_end, std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback);
   Watcher(SyncClient const& client, std::string const& key,
           std::string const& range_end, std::function<void(Response)> callback,
           std::function<void(bool)> wait_callback);
-  Watcher(Client const& client, std::string const& key, int64_t fromIndex,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback, bool recursive = false);
   Watcher(SyncClient const& client, std::string const& key, int64_t fromIndex,
           std::function<void(Response)> callback,
           std::function<void(bool)> wait_callback, bool recursive = false);
-  Watcher(Client const& client, std::string const& key,
-          std::string const& range_end, int64_t fromIndex,
-          std::function<void(Response)> callback,
-          std::function<void(bool)> wait_callback);
   Watcher(SyncClient const& client, std::string const& key,
           std::string const& range_end, int64_t fromIndex,
           std::function<void(Response)> callback,
@@ -146,8 +137,9 @@ class Watcher {
   Watcher(Watcher&&) = delete;
 
   /**
-   * Wait util the task has been stopped, actively or passively, e.g., the
-   * watcher get cancelled or the server closes the connection.
+   * Wait until the watcher has stopped: it was cancelled, or failed with an
+   * error that reconnecting can't fix. A broken connection doesn't stop it;
+   * it reconnects instead.
    *
    * Returns true if the watcher is been normally cancelled, otherwise false.
    */
@@ -182,7 +174,6 @@ class Watcher {
 
  protected:
   void doWatch(std::string const& key, std::string const& range_end,
-               std::string const& auth_token,
                std::function<void(Response)> callback);
 
   std::function<void(Response)> callback;

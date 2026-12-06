@@ -95,35 +95,30 @@ void etcdv3::AsyncLeaseKeepAliveResponse::ParseResponse(
   value.set_ttl(resp.ttl());
 }
 
+namespace {
+etcdv3::Member to_member(etcdserverpb::Member const& member) {
+  etcdv3::Member m;
+  m.set_id(member.id());
+  m.set_name(member.name());
+  m.set_clientURLs(std::vector<std::string>(member.clienturls().begin(),
+                                            member.clienturls().end()));
+  m.set_peerURLs(std::vector<std::string>(member.peerurls().begin(),
+                                          member.peerurls().end()));
+  m.set_learner(member.islearner());
+  return m;
+}
+}  // namespace
+
 void etcdv3::AsyncMemberAddResponse::ParseResponse(MemberAddResponse& resp) {
   index = resp.header().revision();
-  std::string member_type = "Member";
-  if (resp.member().islearner()) {
-    member_type = "Learner";
-  }
-  std::cout << "Member (" << resp.member().id() << ")"
-            << " Added to the etcd cluster as " << member_type << std::endl;
+  // the member that was added
+  members.push_back(to_member(resp.member()));
 }
 
 void etcdv3::AsyncMemberListResponse::ParseResponse(MemberListResponse& resp) {
   index = resp.header().revision();
-  for (auto member : resp.members()) {
-    etcdv3::Member m;
-    m.set_id(member.id());
-    m.set_name(member.name());
-
-    std::vector<std::string> clientUrlsVec, peerUrlsVec;
-    for (const auto& clientUrl : member.clienturls()) {
-      clientUrlsVec.push_back(clientUrl);
-    }
-    for (const auto& peerUrl : member.peerurls()) {
-      peerUrlsVec.push_back(peerUrl);
-    }
-
-    m.set_clientURLs(clientUrlsVec);
-    m.set_peerURLs(peerUrlsVec);
-
-    members.push_back(m);
+  for (auto const& member : resp.members()) {
+    members.push_back(to_member(member));
   }
 }
 
@@ -310,6 +305,13 @@ void etcdv3::AsyncWatchResponse::ParseResponse(WatchResponse& reply) {
     error_code = grpc::StatusCode::OUT_OF_RANGE;
     error_message = "required revision has been compacted";
     compact_revision = reply.compact_revision();
+    return;
+  }
+  if (reply.canceled()) {
+    error_code = grpc::StatusCode::CANCELLED;
+    error_message = reply.cancel_reason().empty()
+                        ? "etcd-cpp-apiv3: the watch was cancelled by etcd"
+                        : reply.cancel_reason();
     return;
   }
   index = reply.header().revision();
@@ -538,22 +540,25 @@ etcdv3::AsyncLeaseGrantResponse etcdv3::AsyncLeaseGrantAction::ParseResponse() {
 
 etcdv3::AsyncLeaseKeepAliveAction::AsyncLeaseKeepAliveAction(
     etcdv3::ActionParameters&& params)
-    : etcdv3::Action(std::move(params)) {
+    // a long-lived stream: grpc_timeout bounds each step, not the whole call
+    : etcdv3::Action(std::move(params), false) {
   isCancelled = false;
+  // let etcd end the stream when the member loses its leader, rather than
+  // accept keep-alives it can't apply
+  context.AddMetadata("hasleader", "true");
   stream = parameters.lease_stub->AsyncLeaseKeepAlive(
       &context, &cq_, (void*) etcdv3::KEEPALIVE_CREATE);
 
-  void* got_tag = nullptr;
-  bool ok = false;
-  if (cq_.Next(&got_tag, &ok) && ok &&
-      got_tag == (void*) etcdv3::KEEPALIVE_CREATE) {
-    // ok
-  } else {
-    status = grpc::Status(grpc::StatusCode::CANCELLED,
-                          "Failed to create a lease keep-alive connection");
+  if (!waitForTag((void*) etcdv3::KEEPALIVE_CREATE,
+                  "creating the lease keep-alive stream")) {
     // cannot continue for further refresh
     isCancelled.store(true);
+    ShutdownAndDrain();
   }
+}
+
+etcdv3::AsyncLeaseKeepAliveAction::~AsyncLeaseKeepAliveAction() {
+  ShutdownAndDrain();
 }
 
 etcdv3::AsyncLeaseKeepAliveResponse
@@ -575,7 +580,10 @@ etcd::Response etcdv3::AsyncLeaseKeepAliveAction::Refresh() {
 
   auto start_timepoint = std::chrono::high_resolution_clock::now();
   if (isCancelled.load()) {
-    status = grpc::Status::CANCELLED;
+    if (status.ok()) {
+      status = grpc::Status(grpc::StatusCode::CANCELLED,
+                            "the lease keep-alive stream is closed");
+    }
     return etcd::Response(ParseResponse(),
                           etcd::detail::duration_till_now(start_timepoint));
   }
@@ -583,115 +591,29 @@ etcd::Response etcdv3::AsyncLeaseKeepAliveAction::Refresh() {
   LeaseKeepAliveRequest leasekeepalive_request;
   leasekeepalive_request.set_id(parameters.lease_id);
 
-  void* got_tag = nullptr;
-  bool ok = false;
-
-  if (parameters.has_grpc_timeout()) {
-    stream->Write(leasekeepalive_request, (void*) etcdv3::KEEPALIVE_WRITE);
-    // wait write finish
-    switch (cq_.AsyncNext(&got_tag, &ok, parameters.grpc_deadline())) {
-    case CompletionQueue::NextStatus::TIMEOUT: {
-      status = grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED,
-                            "gRPC timeout during keep alive write");
-      break;
-    }
-    case CompletionQueue::NextStatus::SHUTDOWN: {
-      status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
-                            "gRPC already shutdown during keep alive write");
-      break;
-    }
-    case CompletionQueue::NextStatus::GOT_EVENT: {
-      if (!ok || got_tag != (void*) etcdv3::KEEPALIVE_WRITE) {
-        return etcd::Response(grpc::StatusCode::ABORTED,
-                              "Failed to create a lease keep-alive connection: "
-                              "write not ok or invalid tag");
-      }
-    }
-    }
-    if (!status.ok()) {
-      this->CancelKeepAlive();
+  stream->Write(leasekeepalive_request, (void*) etcdv3::KEEPALIVE_WRITE);
+  if (waitForTag((void*) etcdv3::KEEPALIVE_WRITE,
+                 "writing a lease keep-alive request")) {
+    stream->Read(&reply, (void*) etcdv3::KEEPALIVE_READ);
+    if (waitForTag((void*) etcdv3::KEEPALIVE_READ,
+                   "reading a lease keep-alive response")) {
       return etcd::Response(ParseResponse(),
                             etcd::detail::duration_till_now(start_timepoint));
     }
-
-    stream->Read(&reply, (void*) etcdv3::KEEPALIVE_READ);
-    // wait read finish
-    switch (cq_.AsyncNext(&got_tag, &ok, parameters.grpc_deadline())) {
-    case CompletionQueue::NextStatus::TIMEOUT: {
-      status = grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED,
-                            "gRPC timeout during keep alive read");
-      break;
-    }
-    case CompletionQueue::NextStatus::SHUTDOWN: {
-      status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
-                            "gRPC already shutdown during keep alive read");
-      break;
-    }
-    case CompletionQueue::NextStatus::GOT_EVENT: {
-      if (ok && got_tag == (void*) etcdv3::KEEPALIVE_READ) {
-        return etcd::Response(ParseResponse(),
-                              etcd::detail::duration_till_now(start_timepoint));
-      }
-      break;
-    }
-    }
-    this->CancelKeepAlive();
-    return etcd::Response(grpc::StatusCode::ABORTED,
-                          "Failed to create a lease keep-alive connection: "
-                          "read not ok or invalid tag");
-  } else {
-    stream->Write(leasekeepalive_request, (void*) etcdv3::KEEPALIVE_WRITE);
-    // wait write finish
-    if (cq_.Next(&got_tag, &ok) && ok &&
-        got_tag == (void*) etcdv3::KEEPALIVE_WRITE) {
-      stream->Read(&reply, (void*) etcdv3::KEEPALIVE_READ);
-      // wait read finish
-      if (cq_.Next(&got_tag, &ok) && ok &&
-          got_tag == (void*) etcdv3::KEEPALIVE_READ) {
-        return etcd::Response(ParseResponse(),
-                              etcd::detail::duration_till_now(start_timepoint));
-      }
-    }
-    this->CancelKeepAlive();
-    return etcd::Response(grpc::StatusCode::ABORTED,
-                          "Failed to create a lease keep-alive connection: "
-                          "read not ok or invalid tag");
   }
+  // the stream is unusable now (and a read or write may still be pending):
+  // close it, keeping the error in `status`
+  this->CancelKeepAlive();
+  return etcd::Response(ParseResponse(),
+                        etcd::detail::duration_till_now(start_timepoint));
 }
 
 void etcdv3::AsyncLeaseKeepAliveAction::CancelKeepAlive() {
   std::lock_guard<std::recursive_mutex> scope_lock(this->protect_is_cancelled);
   if (!isCancelled.exchange(true)) {
-    void* got_tag = nullptr;
-    bool ok = false;
-
-    stream->WritesDone((void*) etcdv3::KEEPALIVE_DONE);
-    if (cq_.Next(&got_tag, &ok) && ok &&
-        got_tag == (void*) etcdv3::KEEPALIVE_DONE) {
-      // ok
-    } else {
-#ifndef NDEBUG
-      std::cerr
-          << "[debug] failed to mark a lease keep-alive connection as DONE: "
-          << context.debug_error_string() << std::endl;
-#endif
-    }
-
-    stream->Finish(&status, (void*) KEEPALIVE_FINISH);
-    if (cq_.Next(&got_tag, &ok) && ok && got_tag == (void*) KEEPALIVE_FINISH) {
-      // ok
-    } else {
-#ifndef NDEBUG
-      std::cerr << "[debug] failed to finish a lease keep-alive connection: "
-                << status.error_message() << ", "
-                << context.debug_error_string() << std::endl;
-#endif
-    }
-
-    // cancel on-the-fly calls
-    context.TryCancel();
-
-    cq_.Shutdown();
+    // Cancelling the stream ends it on the etcd side too; the lease itself is
+    // not affected. Draining frees the call, even with operations pending.
+    ShutdownAndDrain();
   }
 }
 
@@ -882,25 +804,28 @@ etcdv3::AsyncLockResponse etcdv3::AsyncLockAction::ParseResponse() {
 
 etcdv3::AsyncObserveAction::AsyncObserveAction(
     etcdv3::ActionParameters&& params)
-    : etcdv3::Action(std::move(params)) {
+    // a long-lived stream: grpc_timeout only bounds creating it
+    : etcdv3::Action(std::move(params), false) {
+  isCancelled.store(false);
   LeaderRequest leader_request;
   leader_request.set_name(parameters.name);
 
   response_reader = parameters.election_stub->AsyncObserve(
       &context, leader_request, &cq_, (void*) etcdv3::ELECTION_OBSERVE_CREATE);
 
-  void* got_tag;
-  bool ok = false;
-  if (cq_.Next(&got_tag, &ok) && ok &&
-      got_tag == (void*) etcdv3::ELECTION_OBSERVE_CREATE) {
-    // n.b.: leave the issue of `Read` to the `waitForResponse`
-  } else {
+  // n.b.: leave the issue of `Read` to the `waitForResponse`
+  if (!waitForTag((void*) etcdv3::ELECTION_OBSERVE_CREATE,
+                  "creating the election observe stream")) {
     status = grpc::Status(grpc::StatusCode::CANCELLED,
-                          "failed to create a observe connection");
+                          "failed to create a observe connection: " +
+                              status.error_message());
     // cannot continue for further observing
     isCancelled.store(true);
+    ShutdownAndDrain();
   }
 }
+
+etcdv3::AsyncObserveAction::~AsyncObserveAction() { ShutdownAndDrain(); }
 
 void etcdv3::AsyncObserveAction::waitForResponse() {
   void* got_tag;
@@ -928,33 +853,8 @@ void etcdv3::AsyncObserveAction::waitForResponse() {
 void etcdv3::AsyncObserveAction::CancelObserve() {
   std::lock_guard<std::mutex> scope_lock(this->protect_is_cancelled);
   if (!isCancelled.exchange(true)) {
-    void* got_tag;
-    bool ok = false;
-
-    response_reader->Finish(&status, (void*) ELECTION_OBSERVE_FINISH);
-
-    // FIXME: not sure why the `Next()` after `Finish()` blocks forever.
-    // Using the `AsyncNext()` without a timeout to ensure the cancel is done.
-    switch (cq_.AsyncNext(
-        &got_tag, &ok,
-        std::chrono::system_clock::now() + std::chrono::microseconds(1))) {
-    case CompletionQueue::NextStatus::TIMEOUT:
-    case CompletionQueue::NextStatus::SHUTDOWN:
-      // ignore
-      break;
-    case CompletionQueue::NextStatus::GOT_EVENT:
-      if (!ok || got_tag != (void*) ELECTION_OBSERVE_FINISH) {
-#ifndef NDEBUG
-        std::cerr << "[debug] failed to finish a election observing connection"
-                  << std::endl;
-#endif
-      }
-    }
-
-    // cancel on-the-fly calls
-    context.TryCancel();
-
-    cq_.Shutdown();
+    // cancel first, so that the pending operations complete, then drain them
+    ShutdownAndDrain();
   }
 }
 
@@ -1046,8 +946,8 @@ etcdv3::AsyncRangeAction::AsyncRangeAction(etcdv3::ActionParameters&& params)
       RangeRequest::SortOrder::RangeRequest_SortOrder_NONE);
 
   // set keys_only and count_only
-  get_request.set_keys_only(params.keys_only);
-  get_request.set_count_only(params.count_only);
+  get_request.set_keys_only(parameters.keys_only);
+  get_request.set_count_only(parameters.count_only);
 
   response_reader = parameters.kv_stub->AsyncRange(&context, get_request, &cq_);
   response_reader->Finish(&reply, &status, (void*) this);
@@ -1221,13 +1121,14 @@ etcdv3::AsyncTxnResponse etcdv3::AsyncUpdateAction::ParseResponse() {
 etcdv3::AsyncWatchAction::AsyncWatchAction(etcdv3::ActionParameters&& params)
     : etcdv3::Action(std::move(params)) {
   isCancelled.store(false);
+  next_revision = parameters.revision > 0 ? parameters.revision : 0;
+  // let etcd cancel the watch when the member loses its leader, instead of
+  // silently delivering no events while it is cut off from the cluster
+  context.AddMetadata("hasleader", "true");
   stream = parameters.watch_stub->AsyncWatch(&context, &cq_,
                                              (void*) etcdv3::WATCH_CREATE);
   this->watch_id =
       std::chrono::high_resolution_clock::now().time_since_epoch().count();
-  // #ifndef NDEBUG
-  //   std::clog << "etcd-cpp-apiv3: watch_id: " << this->watch_id << std::endl;
-  // #endif
 
   WatchRequest watch_req;
   WatchCreateRequest watch_create_req;
@@ -1239,240 +1140,163 @@ etcdv3::AsyncWatchAction::AsyncWatchAction(etcdv3::ActionParameters&& params)
 
   watch_req.mutable_create_request()->CopyFrom(watch_create_req);
 
-  // wait "create" success (the stream becomes ready)
-  void* got_tag;
-  bool ok = false;
-  if (cq_.Next(&got_tag, &ok) && ok &&
-      got_tag == (void*) etcdv3::WATCH_CREATE) {
+  // wait "create" success (the stream becomes ready), then send the
+  // WatchCreateRequest and start to read the first reply
+  bool closed = false;
+  bool started = waitForTag((void*) etcdv3::WATCH_CREATE,
+                            "creating the watch stream", &closed);
+  if (started) {
     stream->Write(watch_req, (void*) etcdv3::WATCH_WRITE);
-  } else {
-    status = grpc::Status(grpc::StatusCode::CANCELLED,
-                          "failed to create a watch connection");
-    // cannot continue for further watching
-    isCancelled.store(true);
+    started = waitForTag((void*) etcdv3::WATCH_WRITE,
+                         "sending the watch request", &closed);
   }
-
-  if (!status.ok()) {
+  if (started) {
+    stream->Read(&reply, (void*) this);
     return;
   }
 
-  // wait "write" (WatchCreateRequest) success, and start to read the first
-  // reply
-  if (cq_.Next(&got_tag, &ok) && ok && got_tag == (void*) etcdv3::WATCH_WRITE) {
-    stream->Read(&reply, (void*) this);
-  } else {
-    status = grpc::Status(grpc::StatusCode::CANCELLED,
-                          "failed to write WatchCreateRequest to server");
-    // cannot continue for further watching
-    isCancelled.store(true);
+  if (closed) {
+    // the stream ended: ask gRPC why (e.g. UNAVAILABLE or UNAUTHENTICATED)
+    grpc::Status why = status;
+    finishStream();
+    void* tag = nullptr;
+    bool ok = false;
+    auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(1);
+    while (cq_.AsyncNext(&tag, &ok, deadline) ==
+               CompletionQueue::NextStatus::GOT_EVENT &&
+           tag != (void*) etcdv3::WATCH_FINISH) {
+    }
+    if (tag != (void*) etcdv3::WATCH_FINISH || status.ok()) {
+      status = why;
+    }
+  }
+  ShutdownAndDrain();
+}
+
+etcdv3::AsyncWatchAction::~AsyncWatchAction() { ShutdownAndDrain(); }
+
+void etcdv3::AsyncWatchAction::finishStream() {
+  stream->Finish(&status, (void*) etcdv3::WATCH_FINISH);
+}
+
+void etcdv3::AsyncWatchAction::track(WatchResponse const& reply) {
+  if (reply.created()) {
+    established = true;
+    if (next_revision <= 0) {
+      // watching "from now": everything up to this revision is behind us
+      next_revision = reply.header().revision() + 1;
+    }
+  }
+  if (reply.events_size() > 0) {
+    next_revision =
+        reply.events(reply.events_size() - 1).kv().mod_revision() + 1;
+  }
+  if (reply.canceled()) {
+    compacted = reply.compact_revision() != 0;
+    cancel_reason = reply.cancel_reason();
+    if (cancel_reason.empty()) {
+      cancel_reason = compacted ? "required revision has been compacted"
+                                : "the watch was cancelled by etcd";
+    }
   }
 }
 
 /**
- * Notes: `Cancel` and `waitForResponse` of watchers.
+ * Notes: how a watch ends.
  *
- * We meet failures about failed to cancel the watcher on Ubuntu 20.04
- * due to unable to receive the "etcdv3::WATCH_FINISH" tag from the gRPC
- * completion queue.
- *
- * See CI:
- * https://github.com/etcd-cpp-apiv3/etcd-cpp-apiv3/actions/runs/5561458372/jobs/10159155857
- *
- * To address the problem, we use the `AsyncNext()` to wait for the
- * the last token from the completion queue (wait for 1 second, once
- * we called the method `stream->Finish()`).
- *
- * Remark: the issue might be caused by lower version etcd.
+ * The stream ends when the read of the next reply fails: because we
+ * cancelled the call (CancelWatch(), or after a reply we were waiting for),
+ * because etcd cancelled the watch, or because the connection broke. We then
+ * call Finish() for the final status, and wait for its WATCH_FINISH tag.
+ * Cancelling the call (rather than sending a WatchCancelRequest) also ends the
+ * watch on the etcd side, as each watch has a stream of its own.
  */
 
 void etcdv3::AsyncWatchAction::waitForResponse() {
-  void* got_tag;
-  bool ok = false;
-  bool the_final_round = false;
-
-  // failed to create the watcher
+  // failed to create the watcher (already shut down), ParseResponse() reports
   if (!status.ok()) {
-    ShutdownAndDrain();
     return;
   }
 
-  while (true) {
-    if (!the_final_round) {
-      if (!cq_.Next(&got_tag, &ok)) {
-        break;
-      }
-    } else {
-      auto deadline =
-          std::chrono::system_clock::now() + std::chrono::seconds(1);
-      switch (cq_.AsyncNext(&got_tag, &ok, deadline)) {
-      case CompletionQueue::NextStatus::TIMEOUT:
-      case CompletionQueue::NextStatus::SHUTDOWN: {
-#ifndef NDEBUG
-        std::cerr << "[warn] watcher does't exit normally" << std::endl;
-#endif
-        // pretend to be received a "WATCH_FINISH" tag: shutdown
-        context.TryCancel();
-        cq_.Shutdown();
-        ok = false;  // jump out
-        break;
-      }
-      case CompletionQueue::NextStatus::GOT_EVENT: {
-        // normal execution flow
-        break;
-      }
-      }
-    }
-    if (ok == false) {
-      break;
-    }
-    if (got_tag == (void*) etcdv3::WATCH_WRITE_CANCEL) {
-      stream->WritesDone((void*) etcdv3::WATCH_WRITES_DONE);
-      continue;
-    }
-    if (got_tag == (void*) etcdv3::WATCH_WRITES_DONE) {
-      the_final_round = true;
-      stream->Finish(&status, (void*) etcdv3::WATCH_FINISH);
-      continue;
-    }
+  void* got_tag;
+  bool ok = false;
+  while (cq_.Next(&got_tag, &ok)) {
     if (got_tag == (void*) etcdv3::WATCH_FINISH) {
-      // shutdown
-      cq_.Shutdown();
+      // `status` now says why the stream ended (e.g. the grpc timeout)
       break;
     }
-    if (got_tag == (void*) this)  // read tag
-    {
-      if (reply.canceled()) {
-        // cancel on-the-fly calls, but don't shutdown the completion queue as
-        // there are still a inflight call to finish
-        context.TryCancel();
-        continue;
-      }
-
-      // we stop watch under two conditions:
-      //
-      // 1. watch for a future revision, return immediately with empty events
-      //    set
-      // 2. receive any effective events.
-      if ((reply.created() &&
-           reply.header().revision() < parameters.revision) ||
-          reply.events_size() > 0) {
-        // leave a warning if the response is too large and been fragmented
-        if (reply.fragment()) {
-          std::cerr
-              << "WARN: The response hasn't been fully received and parsed"
-              << std::endl;
-        }
-
-        // cancel the watcher after receiving the good response
-        this->CancelWatch();
-
-        // start the next round to read finish messages, read into "&dummy"
-        // (use nullptr, as it won't be touched).
-        stream->Read(nullptr, (void*) etcdv3::WATCH_FINISH);
-      } else {
-        // start the next round to read reply, read into "&reply"
-        stream->Read(&reply, (void*) this);
-      }
+    if (got_tag != (void*) this) {
       continue;
     }
-    if (isCancelled.load()) {
-      // invalid tag, and is cancelled
+    if (!ok) {
+      finishStream();
+      continue;
+    }
+    track(reply);
+    // we stop watch under three conditions:
+    //
+    // 1. etcd cancelled the watch (ParseResponse() reports why)
+    // 2. watch for a future revision, return immediately with empty events
+    //    set
+    // 3. receive any effective events.
+    if (reply.canceled() ||
+        (reply.created() && reply.header().revision() < parameters.revision) ||
+        reply.events_size() > 0) {
       break;
     }
+    // start the next round to read reply, read into "&reply"
+    stream->Read(&reply, (void*) this);
   }
-  // Whichever way the loop ended, operations may still be pending on the
-  // stream: drain them so the call and its channel are released.
+  // done with the stream: cancel it and free the call
+  isCancelled.store(true);
   ShutdownAndDrain();
 }
 
 void etcdv3::AsyncWatchAction::waitForResponse(
     std::function<void(etcd::Response)> callback) {
-  void* got_tag;
-  bool ok = false;
-  bool the_final_round = false;
-
-  // failed to create the watcher
+  // failed to create the watcher (already shut down): the owner decides
+  // whether to try again or to report the error
   if (!status.ok()) {
-    auto resp = ParseResponse();
-    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::high_resolution_clock::now() - start_timepoint);
-    callback(etcd::Response(resp, duration));
-    ShutdownAndDrain();
     return;
   }
 
-  while (true) {
-    if (!the_final_round) {
-      if (!cq_.Next(&got_tag, &ok)) {
-        break;
-      }
-    } else {
-      auto deadline =
-          std::chrono::system_clock::now() + std::chrono::seconds(1);
-      switch (cq_.AsyncNext(&got_tag, &ok, deadline)) {
-      case CompletionQueue::NextStatus::TIMEOUT:
-      case CompletionQueue::NextStatus::SHUTDOWN: {
-        std::cerr << "[warn] watcher does't exit normally" << std::endl;
-        // pretend to be received a "WATCH_FINISH" tag: shutdown
-        context.TryCancel();
-        cq_.Shutdown();
-        ok = false;  // jump out
-        break;
-      }
-      case CompletionQueue::NextStatus::GOT_EVENT: {
-        // normal execution flow
-        break;
-      }
-      }
-    }
-    if (ok == false) {
-      break;
-    }
-    if (got_tag == (void*) etcdv3::WATCH_WRITE_CANCEL) {
-      stream->WritesDone((void*) etcdv3::WATCH_WRITES_DONE);
-      continue;
-    }
-    if (got_tag == (void*) etcdv3::WATCH_WRITES_DONE) {
-      the_final_round = true;
-      stream->Finish(&status, (void*) etcdv3::WATCH_FINISH);
-      continue;
-    }
+  void* got_tag;
+  bool ok = false;
+  while (cq_.Next(&got_tag, &ok)) {
     if (got_tag == (void*) etcdv3::WATCH_FINISH) {
-      // shutdown
-      cq_.Shutdown();
+      // `status` now says why the stream ended
       break;
     }
-    if (got_tag == (void*) this)  // read tag
-    {
-      if (reply.canceled()) {
-        if (reply.compact_revision() != 0) {
-          auto resp = ParseResponse();
-          auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-              std::chrono::high_resolution_clock::now() - start_timepoint);
-          callback(etcd::Response(resp, duration));
-        }
-        // cancel on-the-fly calls, but don't shutdown the completion queue as
-        // there are still a inflight call to finish
-        context.TryCancel();
-        continue;
-      }
-
-      // for the callback case, we don't invoke callback immediately if watching
-      // for a future revision, we wait until there are some effective events.
-      if (reply.events_size()) {
-        auto resp = ParseResponse();
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::high_resolution_clock::now() - start_timepoint);
-        callback(etcd::Response(resp, duration));
-        start_timepoint = std::chrono::high_resolution_clock::now();
-      }
-      stream->Read(&reply, (void*) this);
+    if (got_tag != (void*) this) {
       continue;
     }
-    if (isCancelled.load()) {
-      // invalid tag, and is cancelled
-      break;
+    if (!ok) {
+      // cancelled by us, or the connection broke
+      finishStream();
+      continue;
     }
+    track(reply);
+    if (reply.canceled()) {
+      if (reply.compact_revision() != 0) {
+        auto resp = ParseResponse();
+        callback(etcd::Response(
+            resp, etcd::detail::duration_till_now(start_timepoint)));
+      }
+      // end the stream; CancelReason() and Compacted() tell what happened
+      context.TryCancel();
+      finishStream();
+      continue;
+    }
+
+    // for the callback case, we don't invoke callback immediately if watching
+    // for a future revision, we wait until there are some effective events.
+    if (reply.events_size()) {
+      auto resp = ParseResponse();
+      callback(etcd::Response(
+          resp, etcd::detail::duration_till_now(start_timepoint)));
+      start_timepoint = std::chrono::high_resolution_clock::now();
+    }
+    stream->Read(&reply, (void*) this);
   }
   // Whichever way the loop ended, operations may still be pending on the
   // stream: drain them so the call and its channel are released.
@@ -1480,11 +1304,10 @@ void etcdv3::AsyncWatchAction::waitForResponse(
 }
 
 void etcdv3::AsyncWatchAction::CancelWatch() {
+  // TryCancel() is thread-safe, and harmless on a call that already ended:
+  // the read in waitForResponse() then fails and the loop finishes the stream.
   if (!isCancelled.exchange(true)) {
-    WatchRequest cancel_req;
-    cancel_req.mutable_cancel_request()->set_watch_id(this->watch_id);
-    stream->Write(cancel_req, (void*) etcdv3::WATCH_WRITE_CANCEL);
-    isCancelled.store(true);
+    context.TryCancel();
   }
 }
 

@@ -25,6 +25,7 @@ etcd_generate_protos(ETCD_PROTO_SRCS
 )
 
 add_library(etcd-cpp-api
+  Connection.cpp
   KeepAlive.cpp
   Response.cpp
   SyncClient.cpp

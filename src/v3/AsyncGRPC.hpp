@@ -278,6 +278,7 @@ class AsyncLeaseGrantAction : public etcdv3::Action {
 class AsyncLeaseKeepAliveAction : public etcdv3::Action {
  public:
   AsyncLeaseKeepAliveAction(etcdv3::ActionParameters&& params);
+  ~AsyncLeaseKeepAliveAction();
   AsyncLeaseKeepAliveResponse ParseResponse();
 
   etcd::Response Refresh();
@@ -377,6 +378,7 @@ class AsyncLockAction : public etcdv3::Action {
 class AsyncObserveAction : public etcdv3::Action {
  public:
   AsyncObserveAction(etcdv3::ActionParameters&& params);
+  ~AsyncObserveAction();
   AsyncObserveResponse ParseResponse();
   void waitForResponse();
   void CancelObserve();
@@ -474,17 +476,45 @@ class AsyncUpdateAction : public etcdv3::Action {
 class AsyncWatchAction : public etcdv3::Action {
  public:
   AsyncWatchAction(etcdv3::ActionParameters&& params);
+  ~AsyncWatchAction();
   AsyncWatchResponse ParseResponse();
+  // wait for the first response with events, then cancel the watch
   void waitForResponse();
+  // pass every response with events to `callback`, until the stream ends
   void waitForResponse(std::function<void(etcd::Response)> callback);
+  // stop the watch; thread-safe, and safe to call at any time
   void CancelWatch();
   bool Cancelled() const;
 
+  // After the stream has ended, for resuming the watch on a new stream:
+
+  // revision to restart from without missing or repeating events, or 0 if
+  // the watch never got that far and should restart as it started
+  int64_t NextRevision() const { return next_revision; }
+  // the watch was created by etcd (as opposed to failing to start)
+  bool Established() const { return established; }
+  // etcd cancelled the watch because its revision was compacted
+  bool Compacted() const { return compacted; }
+  // reason given by etcd when it cancelled the watch, if it did
+  std::string const& CancelReason() const { return cancel_reason; }
+  // how the stream ended
+  grpc::Status const& FinalStatus() const { return status; }
+
  private:
+  // record what `reply` says about where the watch is
+  void track(WatchResponse const& reply);
+  // request the final status of an ended stream; its tag is WATCH_FINISH
+  void finishStream();
+
   int64_t watch_id = -1;
   WatchResponse reply;
   std::unique_ptr<ClientAsyncReaderWriter<WatchRequest, WatchResponse>> stream;
   std::atomic_bool isCancelled;
+
+  int64_t next_revision = 0;
+  bool established = false;
+  bool compacted = false;
+  std::string cancel_reason;
 };
 }  // namespace etcdv3
 
