@@ -2,6 +2,10 @@
 #include <catch.hpp>
 
 #include <chrono>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include "etcd/SyncClient.hpp"
@@ -78,3 +82,54 @@ TEST_CASE("keepalive auto-grant") {
   std::this_thread::sleep_for(std::chrono::seconds(5));
   keepalive->Cancel();
 }
+
+TEST_CASE("keepalive cancel interrupts the wait for the next refresh") {
+  etcd::SyncClient etcd(etcd_uri);
+  // refreshes every 10 seconds
+  etcd::KeepAlive keepalive(etcd, 30);
+  REQUIRE(keepalive.Lease() != 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  auto start = std::chrono::steady_clock::now();
+  keepalive.Cancel();
+  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+  auto finished = keepalive.Finished();
+  REQUIRE(finished.wait_for(std::chrono::seconds(0)) ==
+          std::future_status::ready);
+  CHECK_NOTHROW(finished.get());
+  CHECK_NOTHROW(keepalive.Check());
+  etcd.leaserevoke(keepalive.Lease());
+}
+
+#ifndef _ETCD_NO_EXCEPTIONS
+TEST_CASE("keepalive handler may destroy the keepalive") {
+  etcd::SyncClient etcd(etcd_uri);
+  std::shared_ptr<etcd::KeepAlive> keepalive;
+  std::promise<std::exception_ptr> failed;
+  std::mutex mutex;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    keepalive = std::make_shared<etcd::KeepAlive>(
+        etcd,
+        [&](std::exception_ptr error) {
+          std::lock_guard<std::mutex> lock(mutex);
+          keepalive.reset();  // must not deadlock (self-join)
+          failed.set_value(error);
+        },
+        3);
+  }
+  int64_t lease;
+  std::shared_future<void> finished;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    lease = keepalive->Lease();
+    finished = keepalive->Finished();
+  }
+  // the next refresh finds the lease gone
+  etcd.leaserevoke(lease);
+  auto error = failed.get_future();
+  REQUIRE(error.wait_for(std::chrono::seconds(5)) ==
+          std::future_status::ready);
+  CHECK_THROWS_AS(std::rethrow_exception(error.get()), std::out_of_range);
+  CHECK_THROWS_AS(finished.get(), std::out_of_range);
+}
+#endif

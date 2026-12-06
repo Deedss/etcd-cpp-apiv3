@@ -1,7 +1,12 @@
 #define CATCH_CONFIG_MAIN
 #include <catch.hpp>
 
+#include <atomic>
 #include <chrono>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include "etcd/SyncClient.hpp"
@@ -172,9 +177,8 @@ TEST_CASE("watch changes on the same key (#212)") {
                 << ", value = " << event.kv().as_string() << std::endl;
     }
   };
-  auto wait_cb = [&](bool) {};
   etcd::Watcher w(client, key_watch, current_index, std::move(internal_cb),
-                  std::move(wait_cb), false);
+                  false);
 
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
   for (int i = 0; i < 10; ++i) {
@@ -182,6 +186,10 @@ TEST_CASE("watch changes on the same key (#212)") {
     client.put(key_watch, value);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
+  w.Cancel();
+  // the key is outside /test: don't leave it for other tests (EtcdTest's
+  // ranges up to "\xC0\x80" would see it)
+  client.rm(key_watch);
 }
 
 TEST_CASE("create two watcher") {
@@ -248,3 +256,74 @@ TEST_CASE("using two watcher") {
 //     std::cout << "std::exception: " << ex.what() << "\n";
 //   }
 // }
+
+TEST_CASE("watcher finished future and callbacks that cancel or throw") {
+  etcd::SyncClient client(etcd_url);
+  client.rmdir("/test-finished", true);
+
+  {
+    etcd::Watcher watcher(client, "/test-finished", printResponse, true);
+    auto finished = watcher.Finished();
+    CHECK(finished.wait_for(std::chrono::milliseconds(100)) ==
+          std::future_status::timeout);
+    watcher.Cancel();
+    REQUIRE(finished.wait_for(std::chrono::seconds(1)) ==
+            std::future_status::ready);
+    CHECK(finished.get() == true);
+    CHECK(watcher.Wait() == true);
+  }
+
+  {
+    // a callback that throws stops the watcher, Finished() has the exception
+    etcd::Watcher watcher(
+        client, "/test-finished",
+        [](etcd::Response) { throw std::runtime_error("callback failed"); },
+        true);
+    client.put("/test-finished/a", "1");
+    auto finished = watcher.Finished();
+    REQUIRE(finished.wait_for(std::chrono::seconds(5)) ==
+            std::future_status::ready);
+    CHECK_THROWS_AS(finished.get(), std::runtime_error);
+    CHECK(watcher.Wait() == false);
+  }
+
+  {
+    // the callback destroys the watcher: must not deadlock (self-join)
+    std::shared_ptr<etcd::Watcher> watcher;
+    std::promise<void> destroyed;
+    std::mutex mutex;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      watcher = std::make_shared<etcd::Watcher>(
+          client, "/test-finished",
+          [&](etcd::Response) {
+            std::lock_guard<std::mutex> lock(mutex);
+            watcher.reset();
+            destroyed.set_value();
+          },
+          true);
+    }
+    client.put("/test-finished/b", "2");
+    CHECK(destroyed.get_future().wait_for(std::chrono::seconds(5)) ==
+          std::future_status::ready);
+  }
+
+  client.rmdir("/test-finished", true);
+}
+
+TEST_CASE("changes right after the watcher is created are seen") {
+  etcd::SyncClient client(etcd_url);
+  client.rmdir("/test-immediate", true);
+  std::atomic<int> events{0};
+  etcd::Watcher watcher(client, "/test-immediate",
+                        [&](etcd::Response resp) {
+                          events += resp.events().size();
+                        },
+                        true);
+  client.put("/test-immediate/a", "1");
+  for (int i = 0; i < 50 && events.load() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  CHECK(events.load() == 1);
+  client.rmdir("/test-immediate", true);
+}

@@ -21,8 +21,9 @@ namespace etcd {
 class Value;
 class Event;
 class Response;
-class Client;
-class SyncClient;
+namespace detail {
+struct ResponseAccess;
+}
 
 /**
  * Represents a value object received from the etcd server
@@ -68,8 +69,7 @@ class Value {
   int64_t lease() const;
 
  protected:
-  friend class Client;
-  friend class SyncClient;
+  friend struct detail::ResponseAccess;
   friend class Response;
   friend class BaseResponse;  // deliberately done since Value class will be
                               // removed during full V3

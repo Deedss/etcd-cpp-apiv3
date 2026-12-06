@@ -13,12 +13,12 @@ static const std::string etcd_url =
     etcdv3::detail::resolve_etcd_endpoints("https://127.0.0.1:2379");
 
 TEST_CASE("setup with auth") {
-  etcd::SyncClient* etcd = etcd::SyncClient::WithSSL(etcd_url, ca, cert, key);
+  auto etcd = etcd::SyncClient::WithSSL(etcd_url, ca, cert, key);
   etcd->rmdir("/test", true);
 }
 
 TEST_CASE("add a new key after authenticate") {
-  etcd::SyncClient* etcd = etcd::SyncClient::WithSSL(etcd_url, ca, cert, key);
+  auto etcd = etcd::SyncClient::WithSSL(etcd_url, ca, cert, key);
   etcd->rmdir("/test", true);
   etcd::Response resp = etcd->add("/test/key1", "42");
   REQUIRE(0 == resp.error_code());
@@ -42,7 +42,7 @@ TEST_CASE("add a new key after authenticate") {
 }
 
 TEST_CASE("read a value from etcd") {
-  etcd::SyncClient* etcd = etcd::SyncClient::WithSSL(etcd_url, ca, cert, key);
+  auto etcd = etcd::SyncClient::WithSSL(etcd_url, ca, cert, key);
   etcd::Response resp = etcd->get("/test/key1");
   CHECK("get" == resp.action());
   REQUIRE(resp.is_ok());
@@ -53,6 +53,6 @@ TEST_CASE("read a value from etcd") {
 }
 
 TEST_CASE("cleanup") {
-  etcd::SyncClient* etcd = etcd::SyncClient::WithSSL(etcd_url, ca, cert, key);
+  auto etcd = etcd::SyncClient::WithSSL(etcd_url, ca, cert, key);
   REQUIRE(0 == etcd->rmdir("/test", true).error_code());
 }

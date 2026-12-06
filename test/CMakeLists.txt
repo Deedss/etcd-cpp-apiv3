@@ -17,6 +17,7 @@ find_package(Threads REQUIRED)
 # while you restart etcd by hand to check that the Watcher reconnects.
 
 set(ETCD_TESTS_BASIC
+  AsyncTest
   CampaignTest
   ElectionTest
   EtcdSyncTest

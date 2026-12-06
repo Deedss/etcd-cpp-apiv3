@@ -12,9 +12,6 @@
 #include "etcd/v3/Member.hpp"
 
 namespace etcdv3 {
-class AsyncWatchAction;
-class AsyncLeaseKeepAliveAction;
-class AsyncObserveAction;
 class V3Response;
 }  // namespace etcdv3
 
@@ -39,54 +36,7 @@ class Watcher;
  */
 class Response {
  public:
-  template <typename T>
-  static etcd::Response create(std::unique_ptr<T> call) {
-    call->waitForResponse();
-    auto v3resp = call->ParseResponse();
-    return etcd::Response(v3resp,
-                          detail::duration_till_now(call->startTimepoint()));
-  }
-
-  template <typename T>
-  static etcd::Response create(std::shared_ptr<T> call) {
-    call->waitForResponse();
-    auto v3resp = call->ParseResponse();
-    return etcd::Response(v3resp,
-                          detail::duration_till_now(call->startTimepoint()));
-  }
-
-  template <typename T>
-  static etcd::Response create(std::unique_ptr<T> call,
-                               std::function<void(Response)> callback) {
-    call->waitForResponse(callback);
-    auto v3resp = call->ParseResponse();
-    return etcd::Response(v3resp,
-                          detail::duration_till_now(call->startTimepoint()));
-  }
-
-  template <typename T>
-  static etcd::Response create(std::function<std::unique_ptr<T>()> fn) {
-    auto call = fn();
-
-    call->waitForResponse();
-    auto v3resp = call->ParseResponse();
-    return etcd::Response(v3resp,
-                          detail::duration_till_now(call->startTimepoint()));
-  }
-
-  template <typename T>
-  static etcd::Response create(std::function<std::shared_ptr<T>()> fn) {
-    auto call = fn();
-
-    call->waitForResponse();
-    auto v3resp = call->ParseResponse();
-    return etcd::Response(v3resp,
-                          detail::duration_till_now(call->startTimepoint()));
-  }
-
   Response();
-
-  Response(const Response&);
 
   /**
    * Returns the error code received from the etcd server. In case of success
@@ -220,9 +170,9 @@ class Response {
   Response(int error_code, std::string const& error_message);
   Response(int error_code, char const* error_message);
 
-  int _error_code;
+  int _error_code = 0;
   std::string _error_message;
-  int64_t _index;
+  int64_t _index = 0;
   std::string _action;
   Value _value;
   Value _prev_value;
@@ -235,12 +185,12 @@ class Response {
   std::vector<Event> _events;      // for watch
   // execute duration (in microseconds), during the action created and response
   // parsed
-  std::chrono::microseconds _duration;
+  std::chrono::microseconds _duration = std::chrono::microseconds::zero();
 
   // cluster metadata
-  uint64_t _cluster_id;
-  uint64_t _member_id;
-  uint64_t _raft_term;
+  uint64_t _cluster_id = 0;
+  uint64_t _member_id = 0;
+  uint64_t _raft_term = 0;
 
   // for lease list
   std::vector<int64_t> _leases;
@@ -248,14 +198,7 @@ class Response {
   // for member list
   std::vector<etcdv3::Member> _members;
 
-  friend class Client;
-  friend class SyncClient;
-  friend class KeepAlive;
-  friend class Watcher;
-
-  friend class etcdv3::AsyncWatchAction;
-  friend class etcdv3::AsyncLeaseKeepAliveAction;
-  friend class etcdv3::AsyncObserveAction;
+  friend struct detail::ResponseAccess;
 };
 }  // namespace etcd
 

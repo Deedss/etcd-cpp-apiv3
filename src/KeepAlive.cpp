@@ -1,66 +1,270 @@
+#include "etcd/KeepAlive.hpp"
+
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <iostream>
-#include <ratio>
+#include <mutex>
+#include <stdexcept>
 
-#include "etcd/KeepAlive.hpp"
-#include "v3/AsyncGRPC.hpp"
+#include <grpcpp/grpcpp.h>
 
-#include <grpc++/grpc++.h>
+#include "Calls.hpp"
+#include "Connection.hpp"
 #include "proto/rpc.grpc.pb.h"
 
-namespace etcdv3 {
-class AsyncLeaseKeepAliveAction;
-}
+struct etcd::KeepAlive::State {
+  std::shared_ptr<detail::Connection> conn;
+  std::atomic<int64_t> timeout_us{0};
+  int ttl = 0;
+  int64_t lease = 0;
+  std::function<void(std::exception_ptr)> handler;
 
-struct etcd::KeepAlive::EtcdServerStubs {
-  std::unique_ptr<etcdserverpb::Lease::Stub> leaseServiceStub;
-  std::unique_ptr<etcdv3::AsyncLeaseKeepAliveAction> call;
+  // Cancel() interrupts the refresh in progress and the wait for the next
+  detail::StopSignal signal;
+  // one refresh at a time: the thread's or Check()'s
+  std::mutex refresh_mutex;
+
+  // how the keep-alive ended: the first to finish() decides
+  std::mutex finish_mutex;
+  bool finished = false;
+  std::promise<void> promise;
+  std::shared_future<void> future = promise.get_future().share();
+
+  // Records the end of the keep-alive (`error` empty: cancelled). Returns
+  // true if this was the first call, so the caller should report it.
+  bool finish(std::exception_ptr error) {
+    std::lock_guard<std::mutex> lock(finish_mutex);
+    if (finished) {
+      return false;
+    }
+    finished = true;
+    if (error) {
+      promise.set_exception(error);
+    } else {
+      promise.set_value();
+    }
+    return true;
+  }
+
+  void report(std::exception_ptr error) {
+    if (!handler) {
+      return;
+    }
+#ifndef _ETCD_NO_EXCEPTIONS
+    try {
+      handler(error);
+    } catch (...) {
+      // there is no one to pass it to on the keep-alive's thread
+#ifndef NDEBUG
+      std::cerr << "[warn] the KeepAlive handler threw an exception"
+                << std::endl;
+#endif
+    }
+#else
+    handler(error);
+#endif
+  }
+
+  std::chrono::microseconds refresh_timeout() const {
+    const std::chrono::microseconds timeout(timeout_us.load());
+    if (timeout > std::chrono::microseconds::zero()) {
+      return timeout;
+    }
+    const std::chrono::microseconds third_of_ttl = std::chrono::milliseconds(
+        static_cast<int64_t>(std::max(ttl, 1)) * 1000 / 3);
+    return std::min<std::chrono::microseconds>(
+        std::max<std::chrono::microseconds>(third_of_ttl,
+                                            std::chrono::seconds(1)),
+        std::chrono::seconds(5));
+  }
+
+  // One refresh, on a keep-alive stream of its own (bounded by the refresh
+  // timeout). Returns an error message on failure; `expired` tells whether
+  // the lease is gone.
+  std::string refresh(int64_t& new_ttl, bool& expired);
+
+  // the refresh loop of the thread, until stopped or failed
+  void run(std::string const& grant_error);
 };
 
-void etcd::KeepAlive::EtcdServerStubsDeleter::operator()(
-    etcd::KeepAlive::EtcdServerStubs* stubs) {
-  if (stubs) {
-    delete stubs;
+namespace {
+std::exception_ptr make_error(std::string const& message, bool expired) {
+  if (expired) {
+    return std::make_exception_ptr(std::out_of_range(message));
+  }
+  return std::make_exception_ptr(std::runtime_error(message));
+}
+}  // namespace
+
+std::string etcd::KeepAlive::State::refresh(int64_t& new_ttl, bool& expired) {
+  expired = false;
+  const auto timeout = refresh_timeout();
+  auto stubs = conn->stubs();
+
+  std::string token;
+  grpc::Status status = signal.token(*conn, *stubs, timeout, token);
+  if (!status.ok()) {
+    if (status.error_code() == grpc::StatusCode::UNAVAILABLE) {
+      conn->report_unavailable();
+    }
+    return "Failed to refresh lease: authentication failed: error code: " +
+           std::to_string(status.error_code()) +
+           ", message: " + status.error_message();
+  }
+
+  grpc::ClientContext context;
+  detail::add_metadata(context, token, true);
+  context.set_deadline(std::chrono::system_clock::now() + timeout);
+  signal.attach(&context);
+  etcdserverpb::LeaseKeepAliveRequest request;
+  request.set_id(lease);
+  etcdserverpb::LeaseKeepAliveResponse reply;
+  auto stream = stubs->lease->LeaseKeepAlive(&context);
+  const bool replied = stream->Write(request) && stream->Read(&reply);
+  if (replied) {
+    // done with the stream: don't wait for etcd to close it
+    context.TryCancel();
+  }
+  status = stream->Finish();
+  signal.detach();
+
+  if (!replied) {
+    if (status.ok()) {
+      status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                            "the lease keep-alive stream ended without a reply");
+    }
+    if (status.error_code() == grpc::StatusCode::UNAUTHENTICATED) {
+      conn->invalidate_token(token);
+    } else if (status.error_code() == grpc::StatusCode::UNAVAILABLE) {
+      conn->report_unavailable();
+    }
+    return "Failed to refresh lease: error code: " +
+           std::to_string(status.error_code()) +
+           ", message: " + status.error_message();
+  }
+  if (reply.ttl() <= 0) {
+    expired = true;
+    return "Failed to refresh lease due to expiration: the new TTL is 0.";
+  }
+  new_ttl = reply.ttl();
+  return std::string{};
+}
+
+void etcd::KeepAlive::State::run(std::string const& grant_error) {
+  using std::chrono::milliseconds;
+  using std::chrono::steady_clock;
+
+  if (!grant_error.empty()) {
+    auto error = make_error(grant_error, false);
+    if (finish(error)) {
+      report(error);
+    }
+    return;
+  }
+
+  // refresh every TTL/3, as etcd's own clients do: a slow or failed refresh
+  // then still leaves time to retry before the lease expires
+  auto interval_for = [](int64_t lease_ttl) {
+    return std::max(milliseconds(std::max<int64_t>(lease_ttl, 1) * 1000 / 3),
+                    milliseconds(500));
+  };
+  detail::Backoff backoff(milliseconds(100), interval_for(ttl));
+
+  // until a refresh tells otherwise, assume the lease lives a TTL from now
+  auto lease_expiry = steady_clock::now() + std::chrono::seconds(ttl);
+  // the first refresh goes out right away
+  milliseconds wait(0);
+  while (true) {
+    if (signal.wait_for(wait)) {
+      return;
+    }
+    int64_t new_ttl = 0;
+    bool expired = false;
+    std::string err;
+    {
+      std::lock_guard<std::mutex> lock(refresh_mutex);
+      if (signal.stopped()) {
+        return;
+      }
+      err = refresh(new_ttl, expired);
+    }
+    if (signal.stopped()) {
+      return;  // the refresh was interrupted by Cancel()
+    }
+
+    const auto now = steady_clock::now();
+    if (err.empty()) {
+      lease_expiry = now + std::chrono::seconds(new_ttl);
+      backoff.reset();
+      wait = interval_for(new_ttl);
+      continue;
+    }
+    if (expired || now >= lease_expiry) {
+      auto error = make_error(err, expired);
+      if (finish(error)) {
+        report(error);
+      }
+      return;
+    }
+    // the lease is still alive: reconnect and try again before it expires
+#ifndef NDEBUG
+    std::cerr << "[warn] " << err << ", retrying" << std::endl;
+#endif
+    wait = std::min(backoff.next(), std::chrono::duration_cast<milliseconds>(
+                                        lease_expiry - now));
   }
 }
 
 etcd::KeepAlive::KeepAlive(SyncClient const& client, int ttl, int64_t lease_id)
-    : ttl(ttl),
-      lease_id(lease_id),
-      continue_next(true),
-      grpc_timeout(client.get_grpc_timeout()) {
+    : KeepAlive(client, nullptr, ttl, lease_id) {}
+
+etcd::KeepAlive::KeepAlive(
+    SyncClient const& client,
+    std::function<void(std::exception_ptr)> const& handler, int ttl,
+    int64_t lease_id)
+    : state_(std::make_shared<State>()),
+      worker_(new detail::Worker()),
+      lease_id(lease_id) {
+  AsyncClient async = client.async();
+  state_->conn = async.connection();
+  state_->timeout_us.store(async.get_grpc_timeout().count());
+  state_->ttl = ttl;
+  state_->handler = handler;
+
+  std::string grant_error;
   if (ttl > 0 && lease_id == 0) {
-    this->lease_id =
-        const_cast<SyncClient&>(client).leasegrant(ttl).value().lease();
+    Response resp = async.leasegrant(ttl).get();
+    if (resp.is_ok()) {
+      this->lease_id = resp.value().lease();
+    } else {
+      grant_error = "Failed to grant a lease: error code: " +
+                    std::to_string(resp.error_code()) +
+                    ", message: " + resp.error_message();
+    }
   }
-  stubs.reset(new EtcdServerStubs{});
-  stubs->leaseServiceStub = Lease::NewStub(client.grpc_channel());
+  state_->lease = this->lease_id;
+  start(grant_error);
+}
 
-  etcdv3::ActionParameters params;
-  params.auth_token.assign(client.current_auth_token());
-  params.grpc_timeout = grpc_timeout;
-  params.lease_id = this->lease_id;
-  params.lease_stub = stubs->leaseServiceStub.get();
+etcd::KeepAlive::KeepAlive(std::shared_ptr<detail::Connection> connection,
+                           std::chrono::microseconds timeout, int ttl,
+                           int64_t lease_id)
+    : state_(std::make_shared<State>()),
+      worker_(new detail::Worker()),
+      lease_id(lease_id) {
+  state_->conn = std::move(connection);
+  state_->timeout_us.store(timeout.count());
+  state_->ttl = ttl;
+  state_->lease = lease_id;
+  start(std::string{});
+}
 
-  continue_next.store(true);
-
-  stubs->call.reset(new etcdv3::AsyncLeaseKeepAliveAction(std::move(params)));
-  refresh_task_ = std::thread([this]() {
-#ifndef _ETCD_NO_EXCEPTIONS
-    try {
-      // start refresh
-      this->refresh();
-    } catch (const std::exception& e) {
-      // propagate the exception
-      eptr_ = std::current_exception();
-    }
-#else
-    const std::string err = this->refresh();
-    if (!err.empty()) {
-      eptr_ = std::make_exception_ptr(std::runtime_error(err));
-    }
-#endif
-  });
+void etcd::KeepAlive::start(std::string const& grant_error) {
+  // the thread co-owns the state: it may outlive the KeepAlive, e.g. when
+  // the handler destroys it
+  auto state = state_;
+  worker_->start([state, grant_error]() { state->run(grant_error); });
 }
 
 etcd::KeepAlive::KeepAlive(std::string const& address, int ttl,
@@ -83,50 +287,6 @@ etcd::KeepAlive::KeepAlive(
                 handler, ttl, lease_id) {}
 
 etcd::KeepAlive::KeepAlive(
-    SyncClient const& client,
-    std::function<void(std::exception_ptr)> const& handler, int ttl,
-    int64_t lease_id)
-    : handler_(handler),
-      ttl(ttl),
-      lease_id(lease_id),
-      continue_next(true),
-      grpc_timeout(client.get_grpc_timeout()) {
-  if (ttl > 0 && lease_id == 0) {
-    this->lease_id =
-        const_cast<SyncClient&>(client).leasegrant(ttl).value().lease();
-  }
-  stubs.reset(new EtcdServerStubs{});
-  stubs->leaseServiceStub = Lease::NewStub(client.grpc_channel());
-
-  etcdv3::ActionParameters params;
-  params.auth_token.assign(client.current_auth_token());
-  // n.b.: keepalive: no need for timeout
-  params.lease_id = this->lease_id;
-  params.lease_stub = stubs->leaseServiceStub.get();
-
-  stubs->call.reset(new etcdv3::AsyncLeaseKeepAliveAction(std::move(params)));
-  refresh_task_ = std::thread([this]() {
-#ifndef _ETCD_NO_EXCEPTIONS
-    try {
-      // start refresh
-      this->refresh();
-    } catch (...) {
-      // propagate the exception
-      eptr_ = std::current_exception();
-    }
-#else
-    const std::string err = this->refresh();
-    if (!err.empty()) {
-      eptr_ = std::make_exception_ptr(std::runtime_error(err));
-    }
-#endif
-    if (eptr_ && handler_) {
-      handler_(eptr_);
-    }
-  });
-}
-
-etcd::KeepAlive::KeepAlive(
     std::string const& address,
     std::function<void(std::exception_ptr)> const& handler, int ttl,
     int64_t lease_id)
@@ -143,116 +303,66 @@ etcd::KeepAlive::KeepAlive(
 etcd::KeepAlive::~KeepAlive() { this->Cancel(); }
 
 void etcd::KeepAlive::Cancel() {
-  if (!continue_next.exchange(false)) {
-    return;
-  }
+  // wakes the thread, and interrupts its refresh if one is in progress
+  state_->signal.stop();
+  state_->finish(nullptr);
+  // (detaches instead if called from the handler, on the thread itself)
+  worker_->finish();
+}
 
-  // stop the thread
-  cv_for_refresh_.notify_all();
-  refresh_task_.join();
-
-  // send a cancel request
-  {
-    std::lock_guard<std::mutex> lock(mutex_for_refresh_);
-    stubs->call->CancelKeepAlive();
-  }
+void etcd::KeepAlive::Abandon() {
+  state_->signal.stop();
+  state_->finish(nullptr);
+  worker_->finish(true);
 }
 
 void etcd::KeepAlive::Check() {
-  if (eptr_) {
-    std::rethrow_exception(eptr_);
-  }
-  // issue an refresh to make sure it still alive
+  std::shared_ptr<State> state = state_;
+  if (state->future.wait_for(std::chrono::seconds(0)) ==
+      std::future_status::ready) {
 #ifndef _ETCD_NO_EXCEPTIONS
-  try {
-    this->refresh_once();
-  } catch (...) {
-    // run canceller first
-    this->Cancel();
-
-    // propagate the exception, as we throw in `Check()`, the `handler` won't be
-    // touched
-    eptr_ = std::current_exception();
-  }
-#else
-  const std::string err = this->refresh_once();
-  if (!err.empty()) {
-    // run canceller first
-    this->Cancel();
-
-    // propagate the exception, as we throw in `Check()`, the `handler` won't be
-    // touched
-    eptr_ = std::make_exception_ptr(std::runtime_error(err));
-  }
+    state->future.get();  // rethrows the error, if any
 #endif
-  if (eptr_ && handler_) {
-    handler_(eptr_);
+    return;
   }
 
+  // issue a refresh to make sure the lease is still alive
+  std::string err;
+  bool expired = false;
+  {
+    std::lock_guard<std::mutex> lock(state->refresh_mutex);
+    if (state->signal.stopped()) {
+      return;
+    }
+    int64_t new_ttl = 0;
+    err = state->refresh(new_ttl, expired);
+  }
+  if (err.empty() || state->signal.stopped()) {
+    return;
+  }
+
+  auto error = make_error(err, expired);
+  const bool first = state->finish(error);
+  state->signal.stop();
+  worker_->finish();
+  if (first) {
+    state->report(error);
+  }
 #ifndef _ETCD_NO_EXCEPTIONS
-  if (eptr_) {
-    // rethrow in `Check()` to keep the consistent semantics
-    std::rethrow_exception(eptr_);
-  }
+  // the error that stopped the keep-alive (ours, or the thread's if it was
+  // first)
+  state->future.get();
 #endif
-  return;
 }
 
-std::string etcd::KeepAlive::refresh() {
-  while (true) {
-    if (!continue_next.load()) {
-      return std::string{};
-    }
-    // minimal resolution: 1 second
-    int keepalive_ttl = std::max(ttl - 1, 1);
-    {
-      std::unique_lock<std::mutex> lock(mutex_for_refresh_);
-      if (cv_for_refresh_.wait_for(lock, std::chrono::seconds(keepalive_ttl)) ==
-          std::cv_status::no_timeout) {
-        if (!continue_next.load()) {
-          return std::string{};
-        }
-#ifndef NDEBUG
-        std::cerr
-            << "[warn] awaked from condition_variable but continue_next is "
-               "not set, maybe due to clock drift."
-            << std::endl;
-#endif
-      }
-    }
-
-    // execute refresh
-    const std::string err = this->refresh_once();
-    if (!err.empty()) {
-      return err;
-    }
-  }
-  return std::string{};
+std::shared_future<void> etcd::KeepAlive::Finished() const {
+  return state_->future;
 }
 
-std::string etcd::KeepAlive::refresh_once() {
-  std::lock_guard<std::mutex> scope_lock(mutex_for_refresh_);
-  if (!continue_next.load()) {
-    return std::string{};
-  }
-  this->stubs->call->mutable_parameters().grpc_timeout = this->grpc_timeout;
-  auto resp = this->stubs->call->Refresh();
-  if (!resp.is_ok()) {
-    const std::string err = "Failed to refresh lease: error code: " +
-                            std::to_string(resp.error_code()) +
-                            ", message: " + resp.error_message();
-#ifndef _ETCD_NO_EXCEPTIONS
-    throw std::runtime_error(err);
-#endif
-    return err;
-  }
-  if (resp.value().ttl() == 0) {
-    const std::string err =
-        "Failed to refresh lease due to expiration: the new TTL is 0.";
-#ifndef _ETCD_NO_EXCEPTIONS
-    throw std::out_of_range(err);
-#endif
-    return err;
-  }
-  return std::string{};
+void etcd::KeepAlive::set_timeout(std::chrono::microseconds timeout) {
+  state_->timeout_us.store(timeout.count());
+}
+
+std::chrono::microseconds etcd::KeepAlive::get_grpc_timeout() const {
+  return std::chrono::microseconds(state_->timeout_us.load());
 }

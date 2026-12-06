@@ -2,6 +2,7 @@
 #include <catch.hpp>
 
 #include <chrono>
+#include <future>
 #include <thread>
 
 #include "etcd/SyncClient.hpp"
@@ -55,31 +56,34 @@ void wait_for_connection(std::string endpoints) {
   }
 }
 
+// The watcher reconnects by itself when etcd restarts. It only stops on
+// errors that reconnecting can't fix (e.g. its revision was compacted): then
+// start a new one.
 void initialize_watcher(const std::string& endpoints, const std::string& prefix,
                         std::function<void(etcd::Response)> callback,
                         std::shared_ptr<etcd::Watcher>& watcher) {
   // wait until the endpoints turn to be available
   wait_for_connection(endpoints);
   etcd::SyncClient client(endpoints);
-
-  // Check if the failed one has been cancelled first
-  if (watcher && watcher->Cancelled()) {
-    std::cout << "watcher's reconnect loop been cancelled" << std::endl;
-    return;
-  }
   watcher.reset(new etcd::Watcher(client, prefix, callback, true));
+}
 
-  // Note that lambda requires `mutable`qualifier.
-  watcher->Wait(
-      [endpoints, prefix, callback,
-       /* By reference for renewing */ &watcher](bool cancelled) mutable {
-        if (cancelled) {
-          std::cout << "watcher's reconnect loop stopped as been cancelled"
-                    << std::endl;
-          return;
-        }
-        initialize_watcher(endpoints, prefix, callback, watcher);
-      });
+// Whether the watcher has stopped by itself, without being cancelled.
+bool watcher_failed(std::shared_ptr<etcd::Watcher> const& watcher) {
+  auto finished = watcher->Finished();
+  if (finished.wait_for(std::chrono::seconds(0)) !=
+      std::future_status::ready) {
+    return false;
+  }
+#ifndef _ETCD_NO_EXCEPTIONS
+  try {
+    return !finished.get();
+  } catch (...) {
+    return true;  // the callback threw
+  }
+#else
+  return !finished.get();
+#endif
 }
 
 TEST_CASE("watch should can be re-established") {
@@ -106,6 +110,10 @@ TEST_CASE("watch should can be re-established") {
 #endif
 
     std::this_thread::sleep_for(std::chrono::seconds(2));
+    if (watcher_failed(watcher)) {
+      std::cout << "watcher stopped, starting a new one" << std::endl;
+      initialize_watcher(etcd_url, my_prefix, print_response, watcher);
+    }
   }
 
   // cancel the worker

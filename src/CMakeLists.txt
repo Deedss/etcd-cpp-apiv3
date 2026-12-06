@@ -25,15 +25,17 @@ etcd_generate_protos(ETCD_PROTO_SRCS
 )
 
 add_library(etcd-cpp-api
+  AsyncClient.cpp
+  Connection.cpp
   KeepAlive.cpp
   Response.cpp
   SyncClient.cpp
   Value.cpp
   Watcher.cpp
-  v3/Action.cpp
-  v3/AsyncGRPC.cpp
   v3/KeyValue.cpp
   v3/Member.cpp
+  v3/Requests.cpp
+  v3/Responses.cpp
   v3/Transaction.cpp
   v3/V3Response.cpp
   v3/action_constants.cpp
@@ -51,10 +53,9 @@ target_include_directories(etcd-cpp-api
     ${ETCD_GEN_DIR}/proto
 )
 
-# SyncClient.hpp forward-declares grpc::Channel only when this is defined;
-# with gRPC >= 1.32 it must always be set, for the library and its users.
-target_compile_definitions(etcd-cpp-api PUBLIC WITH_GRPC_CHANNEL_CLASS)
-target_compile_features(etcd-cpp-api PUBLIC cxx_std_11)
+# The public headers only need C++11; the library itself needs C++14, as
+# gRPC >= 1.48 does.
+target_compile_features(etcd-cpp-api PUBLIC cxx_std_11 PRIVATE cxx_std_14)
 
 # gRPC/protobuf only appear in private headers, so users never need their headers.
 target_link_libraries(etcd-cpp-api PRIVATE gRPC::grpc++ protobuf::libprotobuf)

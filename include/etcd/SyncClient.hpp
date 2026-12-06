@@ -2,45 +2,14 @@
 #define __ETCD_SYNC_CLIENT_HPP__
 
 #include <chrono>
-#include <map>
 #include <memory>
-#include <mutex>
-#include <ratio>
 #include <string>
 
+#include "etcd/AsyncClient.hpp"
 #include "etcd/Response.hpp"
 #include "etcd/v3/action_constants.hpp"
 
 namespace etcdv3 {
-struct ActionParameters;
-
-class AsyncCompareAndDeleteAction;
-class AsyncCompareAndSwapAction;
-class AsyncDeleteAction;
-class AsyncCampaignAction;
-class AsyncProclaimAction;
-class AsyncLeaderAction;
-class AsyncObserveAction;
-class AsyncResignAction;
-class AsyncHeadAction;
-class AsyncLeaseGrantAction;
-class AsyncLeaseRevokeAction;
-class AsyncLeaseKeepAliveAction;
-class AsyncLeaseTimeToLiveAction;
-class AsyncLeaseLeasesAction;
-class AsyncLockAction;
-class AsyncAddMemberAction;
-class AsyncListMemberAction;
-class AsyncRemoveMemberAction;
-class AsyncUnlockAction;
-class AsyncPutAction;
-class AsyncRangeAction;
-class AsyncSetAction;
-class AsyncTxnAction;
-class AsyncUpdateAction;
-class AsyncWatchAction;
-
-enum class AtomicityType;
 class Transaction;
 
 namespace detail {
@@ -49,50 +18,37 @@ std::string resolve_etcd_endpoints(std::string const& default_endpoints);
 }  // namespace detail
 }  // namespace etcdv3
 
-#if defined(WITH_GRPC_CHANNEL_CLASS)
 namespace grpc {
 class Channel;
 class ChannelArguments;
 }  // namespace grpc
-#else
-namespace grpc_impl {
-class Channel;
-class ChannelArguments;
-}  // namespace grpc_impl
-#endif
 
 namespace etcd {
+namespace detail {
+class Connection;
+}  // namespace detail
+
 using etcdv3::ERROR_ACTION_CANCELLED;
 using etcdv3::ERROR_COMPARE_FAILED;
 using etcdv3::ERROR_KEY_ALREADY_EXISTS;
 using etcdv3::ERROR_KEY_NOT_FOUND;
 
-class KeepAlive;
-class Watcher;
-class Client;
 
 /**
- * Client is responsible for maintaining a connection towards an etcd server.
- * Etcd operations can be reached via the methods of the client.
- */
-/**
- * SyncClient is a wrapper around etcd::Client and provides a simplified sync
- * interface with blocking operations.
+ * SyncClient maintains a connection to an etcd cluster and provides blocking
+ * operations: every call waits for etcd's answer and returns a Response.
+ * Failures, including connection problems, are reported as an error code and
+ * message on the Response.
  *
- * In case of any exceptions occur in the backend the Response value's
- * error_message will contain the text of the exception and the error code will
- * be 600
+ * The client recovers from connection problems by itself: gRPC reconnects,
+ * reads are retried while etcd is unavailable, the endpoints are resolved
+ * again when they become unreachable, and with username/password an expired
+ * or rejected auth token is renewed.
  *
- * Use this class only if performance does not matter.
+ * async() gives the same operations without blocking, returning futures.
+ * SyncClient is safe to use from several threads at once.
  */
 class SyncClient {
- private:
-  class TokenAuthenticator;
-  class TokenAuthenticatorDeleter {
-   public:
-    void operator()(TokenAuthenticator* authenticator);
-  };
-
  public:
   /**
    * Constructs an etcd client object.
@@ -113,11 +69,7 @@ class SyncClient {
    * @param arguments user provided grpc channel arguments.
    */
   SyncClient(std::string const& etcd_url,
-#if defined(WITH_GRPC_CHANNEL_CLASS)
              grpc::ChannelArguments const& arguments
-#else
-             grpc_impl::ChannelArguments const& arguments
-#endif
   );
 
   /**
@@ -128,8 +80,9 @@ class SyncClient {
    * @param load_balancer is the load balance strategy, can be one of
    * round_robin/pick_first/grpclb/xds.
    */
-  static SyncClient* WithUrl(std::string const& etcd_url,
-                             std::string const& load_balancer = "round_robin");
+  static std::unique_ptr<SyncClient> WithUrl(
+      std::string const& etcd_url,
+      std::string const& load_balancer = "round_robin");
 
   /**
    * Constructs an etcd client object.
@@ -138,12 +91,9 @@ class SyncClient {
    * "http://127.0.0.1:2379", or multiple url, separated by ',' or ';'.
    * @param arguments user provided grpc channel arguments.
    */
-  static SyncClient* WithUrl(std::string const& etcd_url,
-#if defined(WITH_GRPC_CHANNEL_CLASS)
-                             grpc::ChannelArguments const& arguments
-#else
-                             grpc_impl::ChannelArguments const& arguments
-#endif
+  static std::unique_ptr<SyncClient> WithUrl(
+      std::string const& etcd_url,
+      grpc::ChannelArguments const& arguments
   );
 
   /**
@@ -175,11 +125,7 @@ class SyncClient {
    */
   SyncClient(std::string const& etcd_url, std::string const& username,
              std::string const& password, int const auth_token_ttl,
-#if defined(WITH_GRPC_CHANNEL_CLASS)
              grpc::ChannelArguments const& arguments
-#else
-             grpc_impl::ChannelArguments const& arguments
-#endif
   );
 
   /**
@@ -194,11 +140,10 @@ class SyncClient {
    * @param auth_token_ttl TTL seconds for auth token, see also
    * `--auth-token-ttl` flags of etcd.
    */
-  static SyncClient* WithUser(std::string const& etcd_url,
-                              std::string const& username,
-                              std::string const& password,
-                              int const auth_token_ttl = 300,
-                              std::string const& load_balancer = "round_robin");
+  static std::unique_ptr<SyncClient> WithUser(
+      std::string const& etcd_url, std::string const& username,
+      std::string const& password, int const auth_token_ttl = 300,
+      std::string const& load_balancer = "round_robin");
 
   /**
    * Constructs an etcd client object.
@@ -211,15 +156,10 @@ class SyncClient {
    * @param auth_token_ttl TTL seconds for auth token, see also
    * `--auth-token-ttl` flags of etcd. Default value should be 300.
    */
-  static SyncClient* WithUser(std::string const& etcd_url,
-                              std::string const& username,
-                              std::string const& password,
-                              int const auth_token_ttl,
-#if defined(WITH_GRPC_CHANNEL_CLASS)
-                              grpc::ChannelArguments const& arguments
-#else
-                              grpc_impl::ChannelArguments const& arguments
-#endif
+  static std::unique_ptr<SyncClient> WithUser(
+      std::string const& etcd_url, std::string const& username,
+      std::string const& password, int const auth_token_ttl,
+      grpc::ChannelArguments const& arguments
   );
 
   /**
@@ -255,11 +195,7 @@ class SyncClient {
   SyncClient(std::string const& etcd_url, std::string const& ca,
              std::string const& cert, std::string const& privkey,
              std::string const& target_name_override,
-#if defined(WITH_GRPC_CHANNEL_CLASS)
              grpc::ChannelArguments const& arguments
-#else
-             grpc_impl::ChannelArguments const& arguments
-#endif
   );
 
   /**
@@ -278,11 +214,11 @@ class SyncClient {
    * @param load_balancer is the load balance strategy, can be one of
    * round_robin/pick_first/grpclb/xds.
    */
-  static SyncClient* WithSSL(std::string const& etcd_url, std::string const& ca,
-                             std::string const& cert = "",
-                             std::string const& privkey = "",
-                             std::string const& target_name_override = "",
-                             std::string const& load_balancer = "round_robin");
+  static std::unique_ptr<SyncClient> WithSSL(
+      std::string const& etcd_url, std::string const& ca,
+      std::string const& cert = "", std::string const& privkey = "",
+      std::string const& target_name_override = "",
+      std::string const& load_balancer = "round_robin");
 
   /**
    * Constructs an etcd client object.
@@ -299,18 +235,22 @@ class SyncClient {
    * @target_name_override@ must exist in the SANS of your SSL certificate.
    * @param arguments user provided grpc channel arguments.
    */
-  static SyncClient* WithSSL(std::string const& etcd_url,
-#if defined(WITH_GRPC_CHANNEL_CLASS)
-                             grpc::ChannelArguments const& arguments,
-#else
-                             grpc_impl::ChannelArguments const& arguments,
-#endif
-                             std::string const& ca,
-                             std::string const& cert = "",
-                             std::string const& privkey = "",
-                             std::string const& target_name_override = "");
+  static std::unique_ptr<SyncClient> WithSSL(
+      std::string const& etcd_url,
+      grpc::ChannelArguments const& arguments,
+      std::string const& ca, std::string const& cert = "",
+      std::string const& privkey = "",
+      std::string const& target_name_override = "");
 
   ~SyncClient();
+
+  /**
+   * The non-blocking interface to the same client: the same requests, each
+   * returning a std::future<Response>. The handle shares the connection,
+   * timeout and locks with this client, and stays usable after this client
+   * is destroyed.
+   */
+  AsyncClient async() const;
 
   /**
    * Get the HEAD revision of the connected etcd server.
@@ -777,17 +717,23 @@ class SyncClient {
   Response leader(std::string const& name);
 
   /**
-   * An observer that will cancel the associated election::observe request
-   * when being destruct.
+   * An observer of an election's leader, see observe(). Destroying it ends
+   * the observation.
    */
   class Observer {
    public:
     ~Observer();
-    // wait at least *one* response from the observer.
+    /**
+     * Wait for the next leader announcement. If the observation ended (e.g.
+     * the connection broke), returns the error; every later call returns it
+     * too.
+     */
     Response WaitOnce();
 
    private:
-    std::shared_ptr<etcdv3::AsyncObserveAction> action = nullptr;
+    Observer();
+    struct Stream;
+    std::unique_ptr<Stream> stream_;
 
     friend class SyncClient;
   };
@@ -814,129 +760,38 @@ class SyncClient {
   Response resign(std::string const& name, int64_t lease_id,
                   std::string const& key, int64_t revision);
 
- private:
-  // TODO: use std::unique_ptr<>
-  std::shared_ptr<etcdv3::AsyncHeadAction> head_internal();
-  std::shared_ptr<etcdv3::AsyncRangeAction> get_internal(
-      std::string const& key, const int64_t revision = 0);
-  std::shared_ptr<etcdv3::AsyncSetAction> add_internal(
-      std::string const& key, std::string const& value,
-      const int64_t leaseId = 0);
-  std::shared_ptr<etcdv3::AsyncPutAction> put_internal(
-      std::string const& key, std::string const& value,
-      const int64_t leaseId = 0);
-  std::shared_ptr<etcdv3::AsyncUpdateAction> modify_internal(
-      std::string const& key, std::string const& value,
-      const int64_t leaseId = 0);
-  std::shared_ptr<etcdv3::AsyncCompareAndSwapAction> modify_if_internal(
-      std::string const& key, std::string const& value, int64_t old_index,
-      std::string const& old_value, etcdv3::AtomicityType const& atomicity_type,
-      const int64_t leaseId = 0);
-  std::shared_ptr<etcdv3::AsyncDeleteAction> rm_internal(
-      std::string const& key);
-  std::shared_ptr<etcdv3::AsyncCompareAndDeleteAction> rm_if_internal(
-      std::string const& key, int64_t old_index, const std::string& old_value,
-      etcdv3::AtomicityType const& atomicity_type);
-  std::shared_ptr<etcdv3::AsyncDeleteAction> rmdir_internal(
-      std::string const& key, bool recursive = false);
-  std::shared_ptr<etcdv3::AsyncDeleteAction> rmdir_internal(
-      std::string const& key, std::string const& range_end);
-  std::shared_ptr<etcdv3::AsyncRangeAction> ls_internal(
-      std::string const& key, size_t const limit, bool const keys_only = false,
-      int64_t revision = 0);
-  std::shared_ptr<etcdv3::AsyncRangeAction> ls_internal(
-      std::string const& key, std::string const& range_end, size_t const limit,
-      bool const keys_only = false, int64_t revision = 0);
-  std::shared_ptr<etcdv3::AsyncWatchAction> watch_internal(
-      std::string const& key, int64_t fromIndex, bool recursive = false);
-  std::shared_ptr<etcdv3::AsyncWatchAction> watch_internal(
-      std::string const& key, std::string const& range_end, int64_t fromIndex);
-  std::shared_ptr<etcdv3::AsyncLeaseRevokeAction> leaserevoke_internal(
-      int64_t lease_id);
-  std::shared_ptr<etcdv3::AsyncLeaseTimeToLiveAction> leasetimetolive_internal(
-      int64_t lease_id);
-  std::shared_ptr<etcdv3::AsyncLeaseLeasesAction> leases_internal();
-  std::shared_ptr<etcdv3::AsyncAddMemberAction> add_member_internal(
-      std::string const& peer_urls, bool is_learner);
-  std::shared_ptr<etcdv3::AsyncListMemberAction> list_member_internal();
-  std::shared_ptr<etcdv3::AsyncRemoveMemberAction> remove_member_internal(
-      const uint64_t member_id);
-  Response lock_internal(std::string const& key,
-                         std::shared_ptr<etcd::KeepAlive> const& keepalive);
-  std::shared_ptr<etcdv3::AsyncLockAction> lock_with_lease_internal(
-      std::string const& key, int64_t lease_id);
-  std::shared_ptr<etcdv3::AsyncUnlockAction> unlock_internal(
-      std::string const& lock_key);
-  std::shared_ptr<etcdv3::AsyncTxnAction> txn_internal(
-      etcdv3::Transaction const& txn);
-  std::shared_ptr<etcdv3::AsyncCampaignAction> campaign_internal(
-      std::string const& name, int64_t lease_id, std::string const& value);
-  std::shared_ptr<etcdv3::AsyncProclaimAction> proclaim_internal(
-      std::string const& name, int64_t lease_id, std::string const& key,
-      int64_t revision, std::string const& value);
-  std::shared_ptr<etcdv3::AsyncLeaderAction> leader_internal(
-      std::string const& name);
-  std::shared_ptr<etcdv3::AsyncResignAction> resign_internal(
-      std::string const& name, int64_t lease_id, std::string const& key,
-      int64_t revision);
-
  public:
   /**
-   * Return current auth token.
+   * Return current auth token (renewing it first if needed), or an empty
+   * string without auth or if authentication failed.
    */
-  const std::string& current_auth_token() const;
+  std::string current_auth_token() const;
 
   /**
    * Obtain the underlying gRPC channel.
    */
-#if defined(WITH_GRPC_CHANNEL_CLASS)
   std::shared_ptr<grpc::Channel> grpc_channel() const;
-#else
-  std::shared_ptr<grpc_impl::Channel> grpc_channel() const;
-#endif
 
   /**
-   * Set a timeout value for grpc operations.
+   * Set a timeout value for grpc operations: the deadline of each request
+   * (zero, the default: none). Watchers, keep-alives and async() handles
+   * created from this client start with it too.
    */
-  template <typename Period = std::micro>
-  void set_grpc_timeout(std::chrono::duration<std::chrono::microseconds::rep,
-                                              Period> const& timeout) {
-    grpc_timeout =
-        std::chrono::duration_cast<std::chrono::milliseconds>(timeout);
+  template <typename Rep, typename Period>
+  void set_grpc_timeout(std::chrono::duration<Rep, Period> const& timeout) {
+    async_.set_grpc_timeout(timeout);
   }
 
   /**
    * Get the current timeout value for grpc operations.
    */
   std::chrono::microseconds get_grpc_timeout() const {
-    return this->grpc_timeout;
+    return async_.get_grpc_timeout();
   }
 
  private:
-#if defined(WITH_GRPC_CHANNEL_CLASS)
-  std::shared_ptr<grpc::Channel> channel;
-#else
-  std::shared_ptr<grpc_impl::Channel> channel;
-#endif
-
-  mutable std::unique_ptr<TokenAuthenticator, TokenAuthenticatorDeleter>
-      token_authenticator;
-  mutable std::chrono::microseconds grpc_timeout =
-      std::chrono::microseconds::zero();
-
-  struct EtcdServerStubs;
-  struct EtcdServerStubsDeleter {
-    void operator()(EtcdServerStubs* stubs);
-  };
-  std::unique_ptr<EtcdServerStubs, EtcdServerStubsDeleter> stubs;
-
-  std::mutex mutex_for_keepalives;
-  std::map<std::string, int64_t> leases_for_locks;
-  std::map<int64_t, std::shared_ptr<KeepAlive>> keep_alive_for_locks;
-
-  friend class KeepAlive;
-  friend class Watcher;
-  friend class Client;
+  // the connection, timeout and locks, shared with async() handles
+  AsyncClient async_;
 };
 
 }  // namespace etcd
